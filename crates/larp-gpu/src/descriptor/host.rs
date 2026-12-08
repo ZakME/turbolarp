@@ -2416,6 +2416,15 @@ macro_rules! once {
 fn srv_desc(words: &[u32; 10]) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     let mut words = *words;
     words[0] = crate::resource::pc_format(words[0]);
+    // (local) A cube view as a one-cube array from its first face: translated shaders read every
+    // cube through a cube-array handle (`larp_shader` lower, `cube_direction`), as the console's
+    // cube descriptors are cube arrays; the title's cube-array views pick a probe by their first face,
+    // which a cube handle on the host does not take.
+    if words[1] == 9 {
+        let clamp = words[6];
+        words[1] = 10;
+        (words[6], words[7], words[8]) = (0, 1, clamp);
+    }
     // SAFETY: 40 bytes in the host's layout.
     unsafe {
         std::ptr::from_ref(&words)
@@ -3213,6 +3222,8 @@ pub(crate) fn in_texture(texture: &ID3D12Resource, words: &[u32; 10], at: usize,
             2 | 4 | 8 | 9 => within(words[at], words[at + 1], mips),
             // Texture1D and Texture2D arrays.
             3 | 5 => within(words[at], words[at + 1], mips) && within(words[at + 2], words[at + 3], depth),
+            // (local) A cube array: its first face and six faces a cube.
+            10 => within(words[at], words[at + 1], mips) && within(words[at + 2], words[at + 3].saturating_mul(6), depth),
             _ => true,
         }
     };
@@ -4634,7 +4645,8 @@ mod tests {
             for dimension in 2..=10 {
                 let desc = null_like_desc(&[format, dimension, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
                 assert!(float(desc), "format {format}, dimension {dimension}");
-                assert_eq!(desc.ViewDimension.0 as u32, dimension);
+                // (local) A cube's null view is a one-cube array's.
+                assert_eq!(desc.ViewDimension.0 as u32, if dimension == 9 { 10 } else { dimension });
             }
             // No dimension, a buffer, a structure: the 2D null of `null_view`.
             for dimension in [0, 1, 11] {

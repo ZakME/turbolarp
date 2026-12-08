@@ -97,7 +97,7 @@ const SYNC_VERTEX_SHADING: u32 = 0x8;
 const SYNC_PIXEL_SHADING: u32 = 0x10;
 const SYNC_DEPTH_STENCIL: u32 = 0x20;
 const SYNC_RENDER_TARGET: u32 = 0x40;
-const SYNC_COMPUTE_SHADING: u32 = 0x80;
+pub(crate) const SYNC_COMPUTE_SHADING: u32 = 0x80;
 const SYNC_RAYTRACING: u32 = 0x100;
 pub(crate) const SYNC_COPY: u32 = 0x200;
 const SYNC_RESOLVE: u32 = 0x400;
@@ -432,6 +432,32 @@ pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, acces
     [
         Texture { sync: [sync, used], access: [held, access], layout: [layout, to], resource, sub, flags: 0 },
         Texture { sync: [used, sync], access: [access, held], layout: [to, layout], resource, sub, flags: 0 },
+    ]
+}
+
+/// Transitions all subresources of a `LAYOUT_SHADER_RESOURCE` texture into
+/// `LAYOUT_UNORDERED_ACCESS` for compute writes and back to `LAYOUT_SHADER_RESOURCE`.
+pub(crate) fn srv_to_uav_around(texture: &ID3D12Resource) -> [Texture; 2] {
+    use windows::core::Interface;
+    let resource = texture.as_raw();
+    let sub = [u32::MAX, 0, 0, 0, 0, 0];
+    [
+        Texture {
+            sync: [SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS],
+            layout: [LAYOUT_SHADER_RESOURCE, LAYOUT_UNORDERED_ACCESS],
+            resource,
+            sub,
+            flags: 0,
+        },
+        Texture {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            layout: [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE],
+            resource,
+            sub,
+            flags: 0,
+        },
     ]
 }
 

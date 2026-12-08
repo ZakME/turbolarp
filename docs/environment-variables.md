@@ -48,6 +48,13 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_HDR` | `0`, `1` | `0` | Enables native HDR10 (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`) when Windows HDR is on. |
 | `LARP_HDR_MAX_NITS` | `200..10000` | EDID | Overrides display peak luminance reported to the title in HDR10 mode. |
 | `LARP_HDR_PAPER_WHITE` | `80..500` | `150` | SDR HUD / UI brightness in nits when `LARP_HDR=1`. |
+| `LARP_RR` | `0`, `1` | `0` | Enables DLSS Ray Reconstruction (`NGX_FEATURE_SUPER_SAMPLING_DENOISING`) in place of DLSS SR (requires HDR & `nvngx_dlssd.dll`), replacing title spatial reflection/shadow denoisers while keeping temporal history. |
+| `LARP_RR_PRESET` | `default`, `d`, `e`, `f` | `f` | DLSS Ray Reconstruction render preset (`Preset F` second-gen transformer by default). |
+| `LARP_RR_HIT` | `0`, `1` | `1` | Enables `SpecularHitDistance` input for Ray Reconstruction (`0` disables it). |
+| `LARP_RR_REACTIVE` | `0`, `1` | `1` | Generates a synthetic HDR emissive reactive mask (`R8_UNORM`) for `DLSS.Input.Bias.Current.Color.Mask` (`0` disables it). |
+| `LARP_RR_TRANSLATION` | `0`, `1` | `1` | Includes camera translation in `WorldToViewMatrix` for Ray Reconstruction (`0` uses rotation only). |
+| `LARP_RR_GBUFFER` | `<spec>` / `none` | built-in | Override G-buffer MRT layout (`pass:...`) or set `LARP_RR_PROBE=<frames>` to dump MRT bindings. |
+| `LARP_TITLE_DENOISERS` | `0`, `1` | auto | `0` disables both spatial filters & temporal history; `1` leaves all title denoisers intact even with RR enabled. |
 | `LARP_MFG_UNLOCKER` | `0`, `1` *(or `true`, `on`)* | `0` | Enables the built-in native MFG unlocker (`2x`–`6x` on RTX 40 Ada with DLSS-G 310.7+ and RTX 50 Blackwell; also the `F10` **Start → MFG Unlocker** row) and loads `winmm.dll` / `MFGUnlocker.dll` from `mfg\` before D3D12/NGX init if present (for RTX 30/20-series GPUs). When an external DLL is used and `LARP_FG_BACKEND` is unset, `streamline` is picked automatically if `sl.interposer.dll`, `sl.common.dll`, `sl.dlss_g.dll`, `sl.reflex.dll`, and `sl.pcl.dll` are found (see `LARP_STREAMLINE_DIR`). |
 | `LARP_DLSS_LOG` | `0`, `1` | `0` | For `1`, include NVIDIA NGX library log messages in `play.log` at info level (also works in ordinary release builds). |
 | `LARP_MFG_UNLOCKER_DLL` | `<path>` | unset | Explicit path to an external MFG Unlocker DLL (`winmm.dll` or `MFGUnlocker.dll`). |

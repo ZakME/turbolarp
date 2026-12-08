@@ -1,831 +1,646 @@
-//! DLSS Ray Reconstruction (NGX's feature 13, `nvngx_dlssd.dll`) in place of DLSS Super
-//! Resolution (`crate::dlss`): `LARP_RR=1` with DLSS answering the title's upscaler. Off by
-//! default.
+//! DLSS Ray Reconstruction (`NVSDK_NGX_Feature_SuperSamplingDenoising = 13`) in place of
+//! DLSS Super Resolution when `LARP_RR=1` or `settings.ini` enables `ray_reconstruction`.
 //!
-//! Ray Reconstruction is DLSS with a denoiser trained on ray-traced images. It reads more than the
-//! title hands its FidelityFX upscaler (colour, depth, motion vectors, exposure): the diffuse
-//! albedo, the specular albedo, and the normals with the roughness (NVIDIA's DLSS-RR guide, 4.1).
-//! The title's deferred renderer writes those in its G-buffer pass, packed its own way, so this
-//! module watches the title's render-target bindings for that pass ([`bound`]), and just before the
-//! upscale a compute pass of ours turns the packed targets into the guides NVIDIA takes
-//! ([`gather`]). Ray Reconstruction runs only when every guide is there, at the render size, and
-//! the colour is HDR; otherwise the frame is upscaled by DLSS SR as before, and the log says once
-//! per change which input is missing and why. `crate::dlss` makes and runs the feature.
-//!
-//! Ported from TrustNo1/Darner PR #431 (`streamline/rr.rs`, `rr/gbuffer.rs`, `rr/convert.rs`,
-//! GPL-3.0): its map of the title's G-buffer, read from the title's own G-buffer and lighting
-//! shaders, and its conversion shader. Here it goes through larp's NGX calls (`crate::dlss`: the
-//! core's exports by function pointer), with the parameter names of NVIDIA/DLSS 310.9.16's
-//! `nvsdk_ngx_helpers_dlssd_d3d.h`. The title's own ray-tracing denoisers stay on: Ray
-//! Reconstruction runs on top of them. With the reflections' spatial filter left out (tried with
-//! byte patches of the retail executable), glossy surfaces indoors came out white and glass pink
-//! or flickering, presumably because the reflections are traced sparsely at half resolution and
-//! that filter fills the gaps. Not ported: the reflections' hit distance and the title's camera
-//! for N·V (a constant 0.5 is used, as Darner does without it).
+//! Converts the title's G-buffer targets into linear diffuse albedo (`RGBA16F`),
+//! integrated specular albedo (`RGBA16F`, `EnvBRDFApprox2`), and world-space normals + linear
+//! roughness (`RGBA16F`, decoded from 24-bit octahedral normals and `1 - gloss`). Falls back to
+//! DLSS Super Resolution transparently on any frame whose G-buffer or HDR input is absent.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+mod convert;
+pub(crate) mod gbuffer;
+
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::*};
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
-use crate::object::This;
+use crate::host::HostList;
 
-/// Whether Ray Reconstruction is asked for (`LARP_RR=1`).
-pub(crate) fn asked() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var_os("LARP_RR").is_some_and(|v| v == "1");
-        if on {
-            tracing::info!("Ray Reconstruction asked for (LARP_RR=1): DLSS-RR where its guides are found, DLSS SR otherwise");
-        }
-        on
-    })
-}
+pub const BUILT_IN: &str = "pass:29/28/28/28/34/28,albedo:0,specular:2f0sq,normals:1oct24,roughness:1gloss";
 
-/// The title's G-buffer pass (Darner's `BUILT_IN` map, `pass:29/28/28/28/34/28,albedo:0,
-/// specular:2f0sq,normals:1oct24,roughness:1gloss`): six colour targets of these formats in this
-/// order, at the render size. Slot 0: the base colour through an sRGB view. Slot 1: the normal as
-/// 24 bits of octahedral x and y in green, blue and alpha (12 bits each), the gloss in red (the
-/// title's lighting takes `1 - red` as roughness). Slot 2: F0 stored as `sqrt(1 - sqrt(1 - F0))`
-/// per channel (the lighting reads `x² (2 - x²)`). Slot 4: the title's motion vectors.
-const PASS: [u32; 6] = [29, 28, 28, 28, 34, 28];
-const ALBEDO: usize = 0;
-const NORMALS: usize = 1;
-const SPECULAR: usize = 2;
-/// A G-buffer pass seen this many frames ago at most is the frame's.
+const FFX_HDR: u32 = 1 << 0;
 const FRESH_FRAMES: u64 = 4;
-/// Resource states NVIDIA's inputs are read in (`NON_PIXEL_SHADER_RESOURCE | PIXEL_SHADER_RESOURCE`).
-const STATE: i32 = 0xc0;
+const GIVE_UP_AFTER: u64 = 30;
 
-#[derive(Clone, Copy, Debug)]
-struct Bound {
-    frame: u64,
-    slots: [usize; 6],
-    size: [u32; 2],
-}
-
-static LATEST: Mutex<Option<Bound>> = Mutex::new(None);
-/// The render size of the last upscale (`crate::dlss`): the G-buffer pass is at that size.
-static RENDER: Mutex<Option<[u32; 2]>> = Mutex::new(None);
-/// Since the start: frames Ray Reconstruction took, frames it left to SR.
-pub(crate) static FRAMES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-
-/// The upscale's render size, for [`bound`].
-pub(crate) fn note_render(render: [u32; 2]) {
-    *RENDER.lock().unwrap_or_else(|e| e.into_inner()) = Some(render);
-}
-
-/// The title bound `handles` as its colour targets and `depth` as its depth
-/// (`crate::draw::State::set_targets`): noted if it is the G-buffer pass at the render size.
-pub(crate) fn bound(handles: &[u64], depth: u64) {
-    if !asked() || handles.len() != PASS.len() {
-        return;
-    }
-    let Some(render) = *RENDER.lock().unwrap_or_else(|e| e.into_inner()) else {
-        return;
-    };
-    let at_render = |texture: &ID3D12Resource| {
-        // SAFETY: a live resource.
-        let d = unsafe { texture.GetDesc() };
-        (
-            d.Width == u64::from(render[0]) && d.Height == render[1],
-            d.Format.0 as u32,
-        )
-    };
-    let mut slots = [0usize; 6];
-    for (i, &handle) in handles.iter().enumerate() {
-        let Some(record) = crate::descriptor::rtv_record(handle) else {
-            return;
-        };
-        let Some(texture) = crate::resource::host_resource(record.resource) else {
-            return;
-        };
-        let (sized, own) = at_render(texture);
-        let view = record.desc().map_or(0, |d| d.Format.0 as u32);
-        let format = if view == 0 { own } else { view };
-        if format != PASS[i] || !sized {
-            return;
-        }
-        slots[i] = record.resource as usize;
-    }
-    let Some(record) = crate::descriptor::dsv_record(depth) else {
-        return;
-    };
-    let Some(texture) = crate::resource::host_resource(record.resource) else {
-        return;
-    };
-    if !at_render(texture).0 {
-        return;
-    }
-    let first = LATEST
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .replace(Bound {
-            frame: crate::frame::current(),
-            slots,
-            size: render,
-        })
-        .is_none();
-    if first {
-        tracing::info!(
-            ?render,
-            "Ray Reconstruction: the title's G-buffer pass found (6 targets, 29/28/28/28/34/28)"
-        );
-    }
-}
-
-/// The guides for one upscale, made this frame by [`gather`] in the resting state [`STATE`].
-pub(crate) struct Guides {
-    pub(crate) albedo: ID3D12Resource,
-    pub(crate) specular: ID3D12Resource,
-    /// Normals in RGB, roughness in alpha (`DLSS.Roughness.Mode` packed).
-    pub(crate) normals: ID3D12Resource,
-}
-
-/// Says why Ray Reconstruction does not take a frame, once per change of reason.
-pub(crate) fn not_taken(why: &str) {
-    static LAST: Mutex<String> = Mutex::new(String::new());
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if *last != why {
-        tracing::warn!("Ray Reconstruction: {why}; DLSS SR takes the frame");
-        *last = why.to_owned();
-    }
-}
-
-fn fallback(why: &str) -> Option<Guides> {
-    FRAMES[1].fetch_add(1, Relaxed);
-    not_taken(why);
-    None
-}
-
-/// Ray Reconstruction cannot start or was given up (`crate::dlss`, which said why): its guides
-/// are not made from then on.
+/// Override from `settings.rs`: 0 = unset (use env), 1 = off, 2 = on.
+static ASKED_OVERRIDE: AtomicU8 = AtomicU8::new(0);
 static GIVEN_UP: AtomicBool = AtomicBool::new(false);
-
-pub(crate) fn give_up() {
-    GIVEN_UP.store(true, Relaxed);
-}
-
-/// The guides for this upscale at `render`, made on `list` before it (the title's binding is
-/// set again after the upscale, `crate::list::upscale_now`); none, said why, where they cannot
-/// be. `hdr`: whether the colour is HDR (Ray Reconstruction takes HDR colour only).
-pub(crate) fn gather(list: &crate::host::HostList, render: [u32; 2], hdr: bool) -> Option<Guides> {
-    if !asked() {
-        return None;
-    }
-    if GIVEN_UP.load(Relaxed) {
-        FRAMES[1].fetch_add(1, Relaxed);
-        return None;
-    }
-    if !hdr {
-        return fallback(
-            "the title's colour is not HDR, and Ray Reconstruction takes HDR colour only",
-        );
-    }
-    let Some(bound) = *LATEST.lock().unwrap_or_else(|e| e.into_inner()) else {
-        return fallback(
-            "the G-buffer pass (29/28/28/28/34/28) was not seen at the render size yet",
-        );
-    };
-    if crate::frame::current().saturating_sub(bound.frame) > FRESH_FRAMES {
-        return fallback(&format!(
-            "the G-buffer pass was not bound in the last {FRESH_FRAMES} frames"
-        ));
-    }
-    if bound.size != render {
-        return fallback(&format!(
-            "the G-buffer pass last bound is {}x{}, not the {}x{} render",
-            bound.size[0], bound.size[1], render[0], render[1]
-        ));
-    }
-    const SHADER_READ: u32 = 0x40;
-    let mut inputs: Vec<(ID3D12Resource, DXGI_FORMAT)> = Vec::with_capacity(3);
-    for (slot, name) in [
-        (ALBEDO, "diffuse albedo"),
-        (NORMALS, "normals"),
-        (SPECULAR, "specular"),
-    ] {
-        let this = bound.slots[slot] as This;
-        // (The binding is up to a few frames old: the title may have released the texture since.)
-        if !crate::resource::is_resource(this) {
-            return fallback(&format!("{name} (slot {slot}): its texture is gone"));
-        }
-        let Some(texture) = crate::resource::host_resource(this) else {
-            return fallback(&format!(
-                "{name} (slot {slot}): its texture has no host copy"
-            ));
-        };
-        let texture = texture.clone();
-        crate::list::uses(list, this, SHADER_READ);
-        // SAFETY: a live texture.
-        let own = unsafe { texture.GetDesc() }.Format;
-        // A typeless texture is read in the format the title rendered it in (the albedo through
-        // its sRGB view, so the read is linear). A fully typed UNORM albedo cannot be viewed as
-        // sRGB: the pass decodes it ([`record`]'s `decode`).
-        let format = if typeless(own.0 as u32) {
-            DXGI_FORMAT(PASS[slot] as i32)
-        } else {
-            own
-        };
-        list.keep(&texture);
-        inputs.push((texture, format));
-    }
-    let decode = inputs[0].1 == DXGI_FORMAT_R8G8B8A8_UNORM;
-    match record(list, render, &inputs, decode) {
-        Ok([albedo, specular, normals]) => Some(Guides {
-            albedo,
-            specular,
-            normals,
-        }),
-        Err(why) => fallback(&format!("the pass that makes its guides: {why}")),
-    }
-}
-
-fn typeless(format: u32) -> bool {
-    matches!(
-        format,
-        1 | 5
-            | 9
-            | 15
-            | 19
-            | 22
-            | 23
-            | 27
-            | 33
-            | 39
-            | 44
-            | 48
-            | 53
-            | 60
-            | 70
-            | 73
-            | 76
-            | 79
-            | 82
-            | 90
-            | 92
-            | 94
-            | 97
-    )
-}
-
-/// The guides' format.
-const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
-/// N·V where the title's camera is not known (Darner's `NOV`).
-const NOV: f32 = 0.5;
-/// The field of view taken as given (radians); else 60 degrees.
-const MIN_FOV_RADIANS: f32 = 0.1;
-const MAX_FOV_RADIANS: f32 = 3.0;
-
-/// Whether a colour format is HDR (16-bit or 11/10-bit floats, 32-bit floats): what Ray
-/// Reconstruction takes.
-pub(crate) fn hdr_format(format: i32) -> bool {
-    matches!(format, 2 | 10 | 16 | 26 | 67)
-}
-
-/// Darner's conversion pass (`rr/convert.rs`), for the title's map: `OCT24 1`, roughness in red as
-/// gloss, specular from F0 stored as `x²(2 - x²)`, and a texel no G-buffer shader wrote (the sky)
-/// given NVIDIA's values there. `EnvBRDFApprox2` is NVIDIA's (DLSS-RR guide 4.2.1). Without the
-/// hit distance and the camera of Darner's (`hit`, `camera` 0).
-const SOURCE: &str = r#"
-#define OCT24 1
-#define ROUGH_CHANNEL 0
-#define GLOSS 1
-#define SPECULAR 2
-#define UNWRITTEN 0.5
-#define RS "RootConstants(num32BitConstants=4, b0), DescriptorTable(SRV(t0, numDescriptors=3), UAV(u0, numDescriptors=3))"
-cbuffer Constants : register(b0) {
-    uint width;
-    uint height;
-    float nov;
-    uint decode_srgb;
-};
-Texture2D<float4> albedo_in : register(t0);
-Texture2D<float4> normals_in : register(t1);
-Texture2D<float4> specular_in : register(t2);
-RWTexture2D<float4> albedo_out : register(u0);
-RWTexture2D<float4> specular_out : register(u1);
-RWTexture2D<float4> normals_out : register(u2);
-
-// The title's G-buffer normal: x in the upper and y in the lower 12 bits of g | b << 8 | a << 16,
-// each q / 2047.5 - 1, folded as an octahedron (its lighting reads it so).
-float3 oct24(float3 gba) {
-    uint3 b = (uint3)round(saturate(gba) * 255.0);
-    uint p = b.x | (b.y << 8) | (b.z << 16);
-    float2 e = float2((float)((p >> 12) & 0xfff), (float)(p & 0xfff)) / 2047.5 - 1.0;
-    float3 n = float3(e, 1.0 - abs(e.x) - abs(e.y));
-    float t = saturate(-n.z);
-    n.x -= n.x >= 0.0 ? t : -t;
-    n.y -= n.y >= 0.0 ? t : -t;
-    return n;
-}
-
-float3 EnvBRDFApprox2(float3 SpecularColor, float alpha, float NoV) {
-    NoV = abs(NoV);
-    float4 X;
-    X.x = 1.f;
-    X.y = NoV;
-    X.z = NoV * NoV;
-    X.w = NoV * X.z;
-    float4 Y;
-    Y.x = 1.f;
-    Y.y = alpha;
-    Y.z = alpha * alpha;
-    Y.w = alpha * Y.z;
-    float2x2 M1 = float2x2(0.99044f, -1.28514f, 1.29678f, -0.755907f);
-    float3x3 M2 = float3x3(1.f, 2.92338f, 59.4188f, 20.3225f, -27.0302f, 222.592f, 121.563f, 626.13f, 316.627f);
-    float2x2 M3 = float2x2(0.0365463f, 3.32707f, 9.0632f, -9.04756f);
-    float3x3 M4 = float3x3(1.f, 3.59685f, -1.36772f, 9.04401f, -16.3174f, 9.22949f, 5.56589f, 19.7886f, -20.2123f);
-    float bias = dot(mul(M1, X.xy), Y.xy) * rcp(dot(mul(M2, X.xyw), Y.xyw));
-    float scale = dot(mul(M3, X.xy), Y.xy) * rcp(dot(mul(M4, X.xzw), Y.xyw));
-    bias *= saturate(SpecularColor.g * 50);
-    return mad(SpecularColor, max(0, scale), max(0, bias));
-}
-
-[RootSignature(RS)]
-[numthreads(8, 8, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
-    if (id.x >= width || id.y >= height) {
-        return;
-    }
-    float4 normal_texel = normals_in[id.xy];
-    float3 albedo = albedo_in[id.xy].rgb;
-    if (decode_srgb != 0) {
-        albedo = albedo <= 0.04045 ? albedo / 12.92 : pow((albedo + 0.055) / 1.055, 2.4);
-    }
-    float3 specular = specular_in[id.xy].rgb;
-    // A texel no G-buffer shader wrote (the sky; the targets are cleared to zero): the values
-    // NVIDIA asks for there, not what zero decodes to.
-    if (!any(normal_texel.rgb) && !any(albedo) && !any(specular)) {
-        albedo_out[id.xy] = float4(UNWRITTEN, UNWRITTEN, UNWRITTEN, 1.0);
-        specular_out[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
-        normals_out[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
-        return;
-    }
-#if OCT24
-    float3 n = oct24(normal_texel.gba);
-#else
-    float3 n = normal_texel.rgb;
-#endif
-    float length_squared = dot(n, n);
-    n = length_squared > 1e-12 ? n * rsqrt(length_squared) : float3(0.0, 0.0, 1.0);
-    float roughness = saturate(normal_texel[ROUGH_CHANNEL]);
-#if GLOSS
-    roughness = 1.0 - roughness;
-#endif
-#if SPECULAR == 2
-    float3 x2 = specular * specular;
-    specular = x2 * (2.0 - x2);
-#endif
-#if SPECULAR != 0
-    specular = EnvBRDFApprox2(specular, roughness * roughness, nov);
-#endif
-    albedo_out[id.xy] = float4(albedo, 1.0);
-    specular_out[id.xy] = float4(specular, 1.0);
-    normals_out[id.xy] = float4(n, roughness);
-}
-"#;
-
-struct Made {
-    root: ID3D12RootSignature,
-    pso: ID3D12PipelineState,
-}
-
-// SAFETY: made once, then only handed by reference to lists while recording; immutable.
-unsafe impl Send for Made {}
-// SAFETY: as above.
-unsafe impl Sync for Made {}
-
-fn made(device: &ID3D12Device) -> Result<&'static Made, String> {
-    static MADE: OnceLock<Result<Made, String>> = OnceLock::new();
-    MADE.get_or_init(|| {
-        let made = (|| -> windows::core::Result<Made> {
-            let code = crate::host::compile(
-                SOURCE,
-                windows::core::s!("main"),
-                windows::core::s!("cs_5_1"),
-            )?;
-            // SAFETY: the blob's own bytes; its root signature is inside it.
-            unsafe {
-                let root: ID3D12RootSignature = device.CreateRootSignature(0, &code)?;
-                let pso: ID3D12PipelineState =
-                    device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                        pRootSignature: std::mem::transmute_copy(&root),
-                        CS: D3D12_SHADER_BYTECODE {
-                            pShaderBytecode: code.as_ptr().cast(),
-                            BytecodeLength: code.len(),
-                        },
-                        ..Default::default()
-                    })?;
-                Ok(Made { root, pso })
-            }
-        })()
-        .map_err(|e| format!("not compiled or not made: {e}"));
-        match &made {
-            Ok(_) => tracing::info!(
-                "Ray Reconstruction: the pass that makes its guides of the G-buffer is ready"
-            ),
-            Err(why) => tracing::warn!("Ray Reconstruction: the pass that makes its guides: {why}"),
-        }
-        made
-    })
-    .as_ref()
-    .map_err(Clone::clone)
-}
-
-struct Targets {
-    size: [u32; 2],
-    textures: [ID3D12Resource; 3],
-}
-
-// SAFETY: the textures are only cloned under the mutex and recorded into lists.
-unsafe impl Send for Targets {}
-
-static TARGETS: Mutex<Option<Targets>> = Mutex::new(None);
-
-fn targets(device: &ID3D12Device, size: [u32; 2]) -> Result<[ID3D12Resource; 3], String> {
-    let mut targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(t) = targets.as_ref()
-        && t.size == size
-    {
-        return Ok(t.textures.clone());
-    }
-    let texture = || -> windows::core::Result<ID3D12Resource> {
-        let mut texture: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation of a texture of ours.
-        unsafe {
-            device.CreateCommittedResource(
-                &D3D12_HEAP_PROPERTIES {
-                    Type: D3D12_HEAP_TYPE_DEFAULT,
-                    ..Default::default()
-                },
-                D3D12_HEAP_FLAG_NONE,
-                &D3D12_RESOURCE_DESC {
-                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-                    Width: u64::from(size[0]),
-                    Height: size[1],
-                    DepthOrArraySize: 1,
-                    MipLevels: 1,
-                    Format: FORMAT,
-                    SampleDesc: DXGI_SAMPLE_DESC {
-                        Count: 1,
-                        Quality: 0,
-                    },
-                    Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                    ..Default::default()
-                },
-                D3D12_RESOURCE_STATES(STATE),
-                None,
-                &mut texture,
-            )?;
-        }
-        texture.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))
-    };
-    let made = (|| Ok::<_, windows::core::Error>([texture()?, texture()?, texture()?]))()
-        .map_err(|e| format!("its {}x{} textures were not made: {e}", size[0], size[1]))?;
-    for (texture, name) in
-        made.iter()
-            .zip(["diffuse albedo", "specular albedo", "normals and roughness"])
-    {
-        crate::host::name(texture, || format!("Ray Reconstruction guide: {name}"));
-    }
-    tracing::info!(
-        ?size,
-        "Ray Reconstruction: textures for its guides made (3 x RGBA16F)"
-    );
-    *targets = Some(Targets {
-        size,
-        textures: made.clone(),
-    });
-    Ok(made)
-}
-
-/// Records the pass on `list`: the three guides of the title's three targets `inputs` (already in
-/// a shader-read state), in [`STATE`] after it. `decode`: the albedo is read as UNORM and is
-/// decoded from sRGB in the pass.
-fn record(
-    list: &crate::host::HostList,
-    render: [u32; 2],
-    inputs: &[(ID3D12Resource, DXGI_FORMAT)],
-    decode: bool,
-) -> Result<[ID3D12Resource; 3], String> {
-    let device = &crate::host::host().ok_or("no host device")?.device;
-    let made = made(device)?;
-    let outputs = targets(device, render)?;
-    let srv = |format: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
-        Format: format,
-        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-            Texture2D: D3D12_TEX2D_SRV {
-                MipLevels: 1,
-                ..Default::default()
-            },
-        },
-    };
-    // SAFETY: a heap of ours, written before it is used; live textures; formats a view of them
-    // may take; an open list (the upscale records into it), which keeps the heap and textures.
-    unsafe {
-        let heap: ID3D12DescriptorHeap = device
-            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                NumDescriptors: 6,
-                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                ..Default::default()
-            })
-            .map_err(|e| format!("its views were not made: {e}"))?;
-        let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
-            as usize;
-        let start = heap.GetCPUDescriptorHandleForHeapStart();
-        let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
-            ptr: start.ptr + i * step,
-        };
-        for (i, (texture, format)) in inputs.iter().enumerate() {
-            device.CreateShaderResourceView(texture, Some(&srv(*format)), at(i));
-        }
-        for (i, output) in outputs.iter().enumerate() {
-            let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                Format: FORMAT,
-                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                    Texture2D: D3D12_TEX2D_UAV::default(),
-                },
-            };
-            device.CreateUnorderedAccessView(output, None, Some(&desc), at(3 + i));
-        }
-        let rest = D3D12_RESOURCE_STATES(STATE);
-        let to = |from, to| {
-            outputs
-                .iter()
-                .map(|t| crate::host::transition(t, from, to))
-                .collect::<Vec<_>>()
-        };
-        let constants: [u32; 4] = [render[0], render[1], NOV.to_bits(), u32::from(decode)];
-        let l = &list.list;
-        l.ResourceBarrier(&to(rest, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
-        l.SetDescriptorHeaps(&[Some(heap.clone())]);
-        l.SetComputeRootSignature(&made.root);
-        l.SetPipelineState(&made.pso);
-        l.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
-        l.SetComputeRootDescriptorTable(1, heap.GetGPUDescriptorHandleForHeapStart());
-        l.Dispatch(render[0].div_ceil(8), render[1].div_ceil(8), 1);
-        l.ResourceBarrier(&to(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, rest));
-        list.keep(&heap);
-    }
-    for texture in &outputs {
-        list.keep(texture);
-    }
-    Ok(outputs)
-}
-
-/// The frame line's part: frames Ray Reconstruction took and left to SR since the start.
-pub(crate) fn line() -> Option<String> {
-    asked().then(|| {
-        format!(
-            "Ray Reconstruction (LARP_RR): {} frames by RR, {} by SR",
-            FRAMES[0].load(Relaxed),
-            FRAMES[1].load(Relaxed)
-        )
-    })
-}
-
-/// Says the counts in the log now and then (every 3,600 upscales while Ray Reconstruction is
-/// asked for), so a run's log shows how many frames it took.
-pub(crate) fn tell_now_and_then() {
-    static N: AtomicU64 = AtomicU64::new(0);
-    if asked()
-        && N.fetch_add(1, Relaxed) % 3600 == 3599
-        && let Some(line) = line()
-    {
-        tracing::info!("{line}");
-    }
-}
-
-/// The frame's camera, from the title's per-view constants (480 bytes; the reflections' temporal
-/// resolve, `sr_denoising:CS_TemporalResolve2_Opaque_FrameStatistics` (shader 71883e40620a567a),
-/// reads them at s1+152; Darner's `streamline/rr.rs` `View`). Row vectors as in D3D: the view
-/// rotation (world to view, no translation: the title renders camera-relative, and its view looks
-/// down -z) and its inverse at word 32. The G-buffer's normals are world-space: Ray
-/// Reconstruction reads them through this.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct View {
-    pub(crate) world_to_view: [[f32; 4]; 4],
-}
-
-/// The reflections' temporal resolve, whose second table holds the per-view constants at 152.
-pub(crate) const VIEW_SHADER: &str = "71883e40620a567a";
-/// Where in that table (in descriptors).
-pub(crate) const VIEW_AT: u64 = 152;
-
+static FAILED_IN_A_ROW: AtomicU64 = AtomicU64::new(0);
+static USED: AtomicU64 = AtomicU64::new(0);
+static FELL_BACK: AtomicU64 = AtomicU64::new(0);
+static LAST_TAKEN: AtomicU8 = AtomicU8::new(0);
+static SWITCHES: AtomicU64 = AtomicU64::new(0);
+static HIT: Mutex<Option<(usize, u64)>> = Mutex::new(None);
 static VIEW: Mutex<Option<View>> = Mutex::new(None);
 
+fn env_flag(name: &str) -> Option<bool> {
+    let v = std::env::var(name).ok()?;
+    let t = v.trim();
+    if t.eq_ignore_ascii_case("1") || t.eq_ignore_ascii_case("on") || t.eq_ignore_ascii_case("true") {
+        Some(true)
+    } else if t.eq_ignore_ascii_case("0") || t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+pub fn ask(on: Option<bool>) {
+    let code = match on {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    ASKED_OVERRIDE.store(code, Relaxed);
+}
+
+pub fn asked() -> bool {
+    match ASKED_OVERRIDE.load(Relaxed) {
+        1 => false,
+        2 => true,
+        // (local) the environment is read once: this runs at every target bind and compute dispatch.
+        _ => {
+            static ENV: OnceLock<bool> = OnceLock::new();
+            *ENV.get_or_init(|| env_flag("LARP_RR").or_else(|| env_flag("DARNER_RR")).unwrap_or(false))
+        }
+    }
+}
+
+pub(crate) fn ready() -> bool {
+    asked() && crate::dlss::rr_available() && !GIVEN_UP.load(Relaxed)
+}
+
+pub fn status() -> String {
+    if !crate::dlss::rr_available() {
+        return "Unavailable (NGX SuperSamplingDenoising missing; check bin/dlss/nvngx_dlssd.dll).".to_owned();
+    }
+    if GIVEN_UP.load(Relaxed) {
+        return "Fell back to DLSS SR after driver refusals.".to_owned();
+    }
+    if !asked() {
+        return "Off (DLSS Super Resolution active).".to_owned();
+    }
+    let used = USED.load(Relaxed);
+    let fell = FELL_BACK.load(Relaxed);
+    if used > 0 {
+        format!("Active ({used} upscalings, {fell} SR fallbacks).")
+    } else {
+        "On (waiting for G-buffer pass).".to_owned()
+    }
+}
+
+pub(crate) fn preset() -> u32 {
+    static PRESET: OnceLock<u32> = OnceLock::new();
+    *PRESET.get_or_init(|| {
+        let raw = std::env::var("LARP_RR_PRESET").unwrap_or_default();
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "default" => 0,
+            "a" => 1,
+            "b" => 2,
+            "c" => 3,
+            "d" => 4,
+            "e" => 5,
+            "f" => 6,
+            "g" => 7,
+            "j" => 10,
+            "k" => 11,
+            "l" => 12,
+            "m" => 13,
+            _ => 6,
+        }
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Roughness {
+    Packed,
+    Slot(usize),
+    Gloss(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Normals {
+    Plain,
+    Oct24,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Specular {
+    Albedo,
+    F0,
+    F0Squared,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Map {
+    pub pass: Vec<u32>,
+    pub albedo: usize,
+    pub specular: usize,
+    pub specular_kind: Specular,
+    pub normals: usize,
+    pub normals_kind: Normals,
+    pub roughness: Roughness,
+    pub specular_motion: Option<usize>,
+}
+
+fn slot_and_suffix(key: &str, value: &str) -> Result<(usize, String), String> {
+    let digits = value.chars().take_while(char::is_ascii_digit).count();
+    let slot = value[..digits].parse::<usize>().map_err(|_| format!("{key}: `{value}` is not a slot number"))?;
+    Ok((slot, value[digits..].trim().to_ascii_lowercase()))
+}
+
+impl Map {
+    pub(crate) fn parse(spec: &str) -> Result<Map, String> {
+        let mut pass = None;
+        let (mut albedo, mut specular, mut normals, mut roughness, mut specular_motion) = (None, None, None, None, None);
+        for part in spec.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            let (key, value) = part.split_once(':').ok_or_else(|| format!("`{part}` is not key:value"))?;
+            let (key, value) = (key.trim().to_ascii_lowercase(), value.trim());
+            let plain = |v: &str| match slot_and_suffix(&key, v)? {
+                (n, s) if s.is_empty() => Ok(n),
+                (_, s) => Err(format!("{key}: `{s}` after the slot means nothing here")),
+            };
+            match key.as_str() {
+                "pass" => {
+                    let formats = value
+                        .split('/')
+                        .map(|f| match f.trim() {
+                            "_" => Ok(0),
+                            f => f.parse::<u32>().map_err(|_| format!("pass: `{f}` is not a format number")),
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    pass = Some(formats);
+                }
+                "albedo" => albedo = Some(plain(value)?),
+                "specular" => {
+                    let (n, s) = slot_and_suffix(&key, value)?;
+                    let kind = match s.as_str() {
+                        "" => Specular::Albedo,
+                        "f0" => Specular::F0,
+                        "f0sq" => Specular::F0Squared,
+                        _ => return Err(format!("specular: `{s}` is not f0 or f0sq")),
+                    };
+                    specular = Some((n, kind));
+                }
+                "normals" => {
+                    let (n, s) = slot_and_suffix(&key, value)?;
+                    let kind = match s.as_str() {
+                        "" => Normals::Plain,
+                        "oct24" => Normals::Oct24,
+                        _ => return Err(format!("normals: `{s}` is not oct24")),
+                    };
+                    normals = Some((n, kind));
+                }
+                "roughness" => {
+                    let (n, s) = slot_and_suffix(&key, value)?;
+                    if !matches!(s.as_str(), "" | "a" | "gloss") {
+                        return Err(format!("roughness: `{s}` is not a or gloss"));
+                    }
+                    roughness = Some((n, s));
+                }
+                "specmv" => specular_motion = Some(plain(value)?),
+                _ => return Err(format!("unknown key `{key}`")),
+            }
+        }
+        let missing = |name: &str| format!("no {name}");
+        let pass = pass.ok_or_else(|| missing("pass"))?;
+        let albedo = albedo.ok_or_else(|| missing("albedo"))?;
+        let (specular, specular_kind) = specular.ok_or_else(|| missing("specular"))?;
+        let (normals, normals_kind) = normals.ok_or_else(|| missing("normals"))?;
+        let (rough_slot, how) = roughness.ok_or_else(|| missing("roughness"))?;
+        let red_free = normals_kind == Normals::Oct24;
+        let roughness = match (how.as_str(), rough_slot == normals) {
+            ("a", true) if red_free => return Err(format!("roughness:{rough_slot}a conflicts with oct24 normals")),
+            ("a", true) => Roughness::Packed,
+            ("a", false) => return Err(format!("roughness:{rough_slot}a must match normals slot ({normals})")),
+            (_, true) if !red_free => return Err(format!("roughness:{rough_slot} collides with plain normals")),
+            ("gloss", _) => Roughness::Gloss(rough_slot),
+            _ => Roughness::Slot(rough_slot),
+        };
+        let map = Map { pass, albedo, specular, specular_kind, normals, normals_kind, roughness, specular_motion };
+        for (name, slot) in map.slots() {
+            match map.pass.get(slot) {
+                None => return Err(format!("{name}:{slot}: slot past pass length {}", map.pass.len())),
+                Some(0) => return Err(format!("{name}:{slot}: null slot")),
+                Some(_) => {}
+            }
+        }
+        Ok(map)
+    }
+
+    pub(crate) fn slots(&self) -> Vec<(&'static str, usize)> {
+        let mut slots = vec![("albedo", self.albedo), ("specular", self.specular), ("normals", self.normals)];
+        if let Roughness::Slot(s) | Roughness::Gloss(s) = self.roughness {
+            slots.push(("roughness", s));
+        }
+        if let Some(s) = self.specular_motion {
+            slots.push(("specmv", s));
+        }
+        slots
+    }
+
+    fn roughness_slot(&self) -> usize {
+        match self.roughness {
+            Roughness::Packed => self.normals,
+            Roughness::Slot(s) | Roughness::Gloss(s) => s,
+        }
+    }
+
+    pub(crate) fn converts(&self) -> bool {
+        self.normals_kind != Normals::Plain
+            || self.specular_kind != Specular::Albedo
+            || matches!(self.roughness, Roughness::Gloss(_))
+            || self.roughness_slot() == self.normals && self.roughness != Roughness::Packed
+            || self.pass.get(self.albedo).is_some_and(|&f| srgb(f))
+    }
+
+    fn plain_normals_refused(&self, format: u32) -> Option<String> {
+        (self.normals_kind == Normals::Plain && !matches!(format, 2 | 6 | 10))
+            .then(|| format!("format {format} is not RGB16F, RGBA16F or RGBA32F"))
+    }
+}
+
+pub(crate) fn map() -> Option<Result<&'static Map, String>> {
+    static MAP: OnceLock<Option<Result<Map, String>>> = OnceLock::new();
+    MAP.get_or_init(|| {
+        let raw = std::env::var("LARP_RR_GBUFFER")
+            .or_else(|_| std::env::var("DARNER_RR_GBUFFER"))
+            .ok();
+        let spec = raw.as_deref().unwrap_or(BUILT_IN).trim();
+        if spec.eq_ignore_ascii_case("none") {
+            None
+        } else {
+            Some(Map::parse(spec))
+        }
+    })
+    .as_ref()
+    .map(|r| r.as_ref().map_err(Clone::clone))
+}
+
+fn srgb(format: u32) -> bool {
+    matches!(format, 29 | 72 | 75 | 78 | 91 | 93 | 99)
+}
+
+pub(crate) fn typeless(format: u32) -> bool {
+    matches!(format, 1 | 5 | 9 | 15 | 19 | 23 | 27 | 33 | 39 | 48 | 53 | 60 | 70 | 73 | 76 | 79 | 82 | 83 | 90 | 92 | 94 | 97)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct View {
+    pub world_to_view: [[f32; 4]; 4],
+    pub view_to_world: [[f32; 4]; 4],
+    pub position: [f32; 3],
+    pub scale: [f32; 2],
+}
+
 impl View {
-    /// The view in the title's per-view constants, if their first block is a rotation (rows of
-    /// unit length at right angles, the fourth row and column those of no translation) and its
-    /// inverse (word 32) is its transpose.
-    pub(crate) fn of_constants(bytes: &[u8; 480]) -> Option<View> {
-        let word = |i: usize| {
-            f32::from_le_bytes([
-                bytes[i * 4],
-                bytes[i * 4 + 1],
-                bytes[i * 4 + 2],
-                bytes[i * 4 + 3],
-            ])
-        };
-        let block = |at: usize| -> [[f32; 4]; 4] {
-            std::array::from_fn(|r| std::array::from_fn(|c| word(at + r * 4 + c)))
-        };
+    pub(crate) fn of_constants(words: &[u32]) -> Option<View> {
+        if words.len() < 51 {
+            return None;
+        }
+        let w = |i: usize| f32::from_bits(words[i]);
+        let block = |at: usize| -> [[f32; 4]; 4] { std::array::from_fn(|r| std::array::from_fn(|c| w(at + r * 4 + c))) };
         let (rotation, inverse) = (block(0), block(32));
         let dot = |a: &[f32; 4], b: &[f32; 4]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
         let rotation_rows = (0..3).all(|i| {
-            (0..3).all(|j| {
-                (dot(&rotation[i], &rotation[j]) - f32::from(u8::from(i == j))).abs() < 1e-3
-            }) && rotation[i][3] == 0.0
+            (0..3).all(|j| (dot(&rotation[i], &rotation[j]) - f32::from(u8::from(i == j))).abs() < 1e-3) && rotation[i][3] == 0.0
         });
-        let no_translation =
-            rotation[3] == [0.0, 0.0, 0.0, 1.0] && inverse[3] == [0.0, 0.0, 0.0, 1.0];
-        let transposed =
-            (0..3).all(|i| (0..3).all(|j| (rotation[i][j] - inverse[j][i]).abs() < 1e-4));
-        (rotation_rows && no_translation && transposed).then_some(View {
-            world_to_view: rotation,
-        })
+        let no_translation = rotation[3] == [0.0, 0.0, 0.0, 1.0] && inverse[3] == [0.0, 0.0, 0.0, 1.0];
+        let transposed = (0..3).all(|i| (0..3).all(|j| (rotation[i][j] - inverse[j][i]).abs() < 1e-4));
+        let scale = [w(16), w(21)].map(|s| if s.is_finite() && s > 0.0 { s } else { 0.0 });
+        if !(rotation_rows && no_translation && transposed) {
+            return None;
+        }
+        let position = [w(48), w(49), w(50)];
+        let mut world_to_view = rotation;
+        // Row-vector convention (`v_row * M`): row 3 holds `-pos * R` so `[pos, 1] * WTV == [0, 0, 0, 1]`.
+        for j in 0..3 {
+            world_to_view[3][j] = -(position[0] * rotation[0][j] + position[1] * rotation[1][j] + position[2] * rotation[2][j]);
+        }
+        world_to_view[3][3] = 1.0;
+        Some(View { world_to_view, view_to_world: inverse, position, scale })
     }
 }
 
-/// Notes the frame's camera from the title's per-view constants (`crate::draw`, the reflections'
-/// temporal resolve); a block that is no rotation keeps the last camera.
-pub(crate) fn note_view(bytes: &[u8; 480]) {
-    static TOLD: [std::sync::Once; 2] = [const { std::sync::Once::new() }; 2];
-    if let Some(view) = View::of_constants(bytes) {
-        TOLD[0].call_once(|| tracing::info!(forward = ?view.world_to_view.map(|r| r[2]), "Ray Reconstruction: the title's camera found (the reflections' per-view constants)"));
-        VIEW_FRAME.store(crate::frame::current(), Relaxed);
-        *VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some(view);
-    } else {
-        TOLD[1].call_once(|| tracing::warn!("Ray Reconstruction: the reflections' per-view constants hold no rotation; the camera stays the last one found"));
-    }
-}
-
-/// The frame a camera was last noted in ([`note_view`], [`try_view`]).
-static VIEW_FRAME: AtomicU64 = AtomicU64::new(0);
-
-/// Whether this frame has no camera yet, so that other compute passes of the reflections' layout
-/// are asked for one ([`try_view`]): the temporal resolve that names it does not run with the
-/// title's reflection filter left out.
-pub(crate) fn camera_wanted() -> bool {
-    VIEW_FRAME.load(Relaxed) != crate::frame::current()
-}
-
-/// The frame's camera from a pass other than the named one, if `bytes` hold one (a rotation and
-/// its transpose, [`View::of_constants`]); anything else is passed over silently.
-pub(crate) fn try_view(bytes: &[u8; 480], shader: &str) {
-    if let Some(view) = View::of_constants(bytes) {
-        static TOLD: std::sync::Once = std::sync::Once::new();
-        TOLD.call_once(|| tracing::info!(shader, "Ray Reconstruction: the title's camera found in another pass of the reflections' layout"));
-        VIEW_FRAME.store(crate::frame::current(), Relaxed);
+pub(crate) fn note_view(words: &[u32]) {
+    if let Some(view) = View::of_constants(words) {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!(forward = ?view.view_to_world[2], position = ?view.position, "Ray Reconstruction: captured camera view");
+        }
         *VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some(view);
     }
 }
 
-/// The last camera noted; none with `LARP_RR_CAMERA=0` (an identity camera, as Darner had
-/// before it read the title's).
-fn view() -> Option<View> {
-    if std::env::var_os("LARP_RR_CAMERA").is_some_and(|v| v == "0") {
+pub(crate) fn note_hit_distance(resource: usize) {
+    *HIT.lock().unwrap_or_else(|e| e.into_inner()) = Some((resource, crate::queue::presented() + 1));
+}
+
+pub(crate) fn view() -> Option<View> {
+    if env_flag("LARP_RR_CAMERA") == Some(false) {
         return None;
     }
-    *VIEW.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// The two matrices Ray Reconstruction takes (`WorldToViewMatrix`, `ViewToClipMatrix`), row-major
-/// for row vectors as Streamline hands them to it. The view space is D3D's, +z ahead: the title's
-/// rotation with its z negated (its view looks down -z), and the projection
-/// `crate::fg` gives Frame Generation, from the upscale's field of view and planes.
-pub(crate) fn matrices(render: [u32; 2], near: f32, far: f32, fov: f32) -> ([f32; 16], [f32; 16]) {
-    let mut world_to_view = [
-        [1.0, 0.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0, 0.0],
-        [0.0, 0.0, 1.0, 0.0],
-        [0.0, 0.0, 0.0, 1.0],
-    ];
-    if let Some(v) = view() {
-        world_to_view = v.world_to_view;
-        for row in &mut world_to_view[..3] {
-            row[2] = -row[2];
-        }
-    } else {
-        static TOLD: std::sync::Once = std::sync::Once::new();
-        TOLD.call_once(|| tracing::warn!("Ray Reconstruction: the title's camera is not known (yet); its normals are read with an identity camera"));
+    let mut v = (*VIEW.lock().unwrap_or_else(|e| e.into_inner()))?;
+    if env_flag("LARP_RR_TRANSLATION") == Some(false) {
+        v.world_to_view[3] = [0.0, 0.0, 0.0, 1.0];
     }
-    let (w, h) = (render[0].max(1) as f32, render[1].max(1) as f32);
-    let inverted = near > far;
-    let (n, f) = (
-        near.min(far).max(1e-3),
-        near.max(far).min(1e6).max(near.min(far) + 1.0),
-    );
-    let fov = if fov.is_finite() && fov > MIN_FOV_RADIANS && fov < MAX_FOV_RADIANS {
-        fov
-    } else {
-        60f32.to_radians()
-    };
-    let ys = 1.0 / (fov / 2.0).tan();
-    let xs = ys / (w / h);
-    let (c, d) = if inverted {
-        (n / (n - f), -n * f / (n - f))
-    } else {
-        (f / (f - n), -n * f / (f - n))
-    };
-    let view_to_clip = [
-        [xs, 0.0, 0.0, 0.0],
-        [0.0, ys, 0.0, 0.0],
-        [0.0, 0.0, c, 1.0],
-        [0.0, 0.0, d, 0.0],
-    ];
-    (
-        world_to_view.concat().try_into().unwrap_or([0.0; 16]),
-        view_to_clip.concat().try_into().unwrap_or([0.0; 16]),
-    )
+    Some(v)
 }
 
-/// Whether this frame's upscaler differs from the last one's: the one that takes over starts
-/// anew (its history is of frames or minutes ago).
 pub(crate) fn switching(by_rr: bool) -> bool {
-    static LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
-    let now = u8::from(by_rr);
-    LAST.swap(now, Relaxed) != now
+    let want = if by_rr { 2 } else { 1 };
+    let last = LAST_TAKEN.load(Relaxed);
+    last != 0 && last != want
+}
+
+pub(crate) fn took(by_rr: bool) {
+    let want = if by_rr { 2 } else { 1 };
+    let before = LAST_TAKEN.swap(want, Relaxed);
+    if before != 0 && before != want {
+        let switches = SWITCHES.fetch_add(1, Relaxed) + 1;
+        if switches <= 10 || switches.is_multiple_of(100) {
+            tracing::info!(switches, to = if by_rr { "Ray Reconstruction" } else { "DLSS SR" }, "DLSS: switched denoiser");
+        }
+    }
+}
+
+pub(crate) fn eval_succeeded() {
+    FAILED_IN_A_ROW.store(0, Relaxed);
+    USED.fetch_add(1, Relaxed);
+}
+
+pub(crate) fn eval_failed(code: u32) {
+    let _ = fallback(&format!("NGX EvaluateFeature refused Ray Reconstruction ({code:#x})"));
+    if FAILED_IN_A_ROW.fetch_add(1, Relaxed) + 1 >= GIVE_UP_AFTER && !GIVEN_UP.swap(true, Relaxed) {
+        tracing::warn!("Ray Reconstruction: {GIVE_UP_AFTER} consecutive NGX refusals; falling back to DLSS SR for this run");
+    }
+}
+
+pub(crate) struct Guides {
+    pub albedo: ID3D12Resource,
+    pub specular: ID3D12Resource,
+    pub normals: ID3D12Resource,
+    pub roughness: Option<ID3D12Resource>,
+    pub hit: Option<ID3D12Resource>,
+    pub reactive: Option<ID3D12Resource>,
+    pub specular_mv: Option<ID3D12Resource>,
+    pub packed: bool,
+    pub converted: bool,
+    _held: Vec<crate::resource::Held>,
+}
+
+fn fallback(why: &str) -> Option<Guides> {
+    FELL_BACK.fetch_add(1, Relaxed);
+    static LAST: Mutex<String> = Mutex::new(String::new());
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if *last != why {
+        tracing::warn!(
+            used = USED.load(Relaxed),
+            fell_back = FELL_BACK.load(Relaxed),
+            "Ray Reconstruction: {why}; DLSS SR upscales this frame"
+        );
+        why.clone_into(&mut last);
+    }
+    None
+}
+
+fn prepared_texture(
+    list: &HostList,
+    resource: usize,
+    name: &str,
+    held: &mut Vec<crate::resource::Held>,
+    least: [u32; 2],
+) -> Result<ID3D12Resource, String> {
+    let Some(pinned) = crate::resource::held_texture(resource) else {
+        return Err(format!("{name}: texture released"));
+    };
+    let this = pinned.get();
+    held.push(pinned);
+    let Some(tex) = crate::dlss::input_resource(list, this) else {
+        return Err(format!("{name}: no host copy"));
+    };
+    // SAFETY: live D3D12 resource.
+    let desc = unsafe { tex.GetDesc() };
+    if desc.Width < u64::from(least[0]) || desc.Height < least[1] {
+        return Err(format!("{name} is {}x{}, smaller than render {}x{}", desc.Width, desc.Height, least[0], least[1]));
+    }
+    Ok(tex.clone())
+}
+
+pub(crate) fn gather(
+    list: &HostList,
+    render: [u32; 2],
+    flags: u32,
+    color: Option<&ID3D12Resource>,
+) -> Option<Guides> {
+    if !ready() {
+        return None;
+    }
+    let map = match map() {
+        None => return fallback("LARP_RR_GBUFFER=none disables G-buffer detection"),
+        Some(Err(why)) => return fallback(&format!("LARP_RR_GBUFFER invalid: {why}")),
+        Some(Ok(map)) => map,
+    };
+    if flags & FFX_HDR == 0 {
+        return fallback("colour input is not HDR");
+    }
+    let now = crate::queue::presented() + 1;
+    let epoch = gbuffer::dispatch_epoch();
+    let bound = if let Some(bound) = gbuffer::latest_for_epoch(render, epoch).or_else(|| gbuffer::latest_for(render)) {
+        bound
+    } else if let Some(other) = gbuffer::latest() {
+        return fallback(&format!(
+            "G-buffer size {}x{} != render {}x{}",
+            other.size[0], other.size[1], render[0], render[1]
+        ));
+    } else {
+        return fallback(&format!("G-buffer {} not yet seen", gbuffer::pass_key(&map.pass)));
+    };
+    if now.saturating_sub(bound.frame) > FRESH_FRAMES {
+        return fallback(&format!("G-buffer {} not bound in the last {FRESH_FRAMES} frames", gbuffer::pass_key(&map.pass)));
+    }
+    let mut held = Vec::new();
+    let mut hit_tex = None;
+    if env_flag("LARP_RR_HIT").or_else(|| env_flag("DARNER_RR_HIT")) != Some(false) {
+        let noted = *HIT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((res, frame)) = noted
+            && now.saturating_sub(frame) <= FRESH_FRAMES
+            && let Ok(tex) = prepared_texture(list, res, "specular hit distance", &mut held, [1, 1])
+            && matches!(unsafe { tex.GetDesc() }.Format.0 as u32, 41 | 54)
+        {
+            hit_tex = Some(tex);
+        }
+    }
+    let mut slot_tex = |slot: usize, name: &str| -> Result<ID3D12Resource, String> {
+        let addr = bound.slot(slot).ok_or_else(|| format!("{name}: slot {slot} missing"))?;
+        prepared_texture(list, addr, name, &mut held, render)
+    };
+    if map.converts() {
+        let mut cache: Vec<(usize, ID3D12Resource)> = Vec::new();
+        let mut get_slot = |slot: usize, name: &str| -> Result<ID3D12Resource, String> {
+            if let Some((_, t)) = cache.iter().find(|(s, _)| *s == slot) {
+                return Ok(t.clone());
+            }
+            let t = slot_tex(slot, name)?;
+            cache.push((slot, t.clone()));
+            Ok(t)
+        };
+        let albedo_in = match get_slot(map.albedo, "albedo") {
+            Ok(t) => t,
+            Err(why) => return fallback(&why),
+        };
+        let normals_in = match get_slot(map.normals, "normals") {
+            Ok(t) => t,
+            Err(why) => return fallback(&why),
+        };
+        let rough_in = match get_slot(map.roughness_slot(), "roughness") {
+            Ok(t) => t,
+            Err(why) => return fallback(&why),
+        };
+        let specular_in = match get_slot(map.specular, "specular") {
+            Ok(t) => t,
+            Err(why) => return fallback(&why),
+        };
+        let inputs = [
+            convert::Input { texture: &albedo_in, view_format: map.pass[map.albedo] },
+            convert::Input { texture: &normals_in, view_format: map.pass[map.normals] },
+            convert::Input { texture: &rough_in, view_format: map.pass[map.roughness_slot()] },
+            convert::Input { texture: &specular_in, view_format: map.pass[map.specular] },
+        ];
+        if let Some(why) = map.plain_normals_refused(convert::view_format(&inputs[1]).0 as u32) {
+            return fallback(&format!("normals: {why}"));
+        }
+        let specular_mv = map
+            .specular_motion
+            .and_then(|slot| slot_tex(slot, "specular motion vectors").ok())
+            .filter(|t| matches!(unsafe { t.GetDesc() }.Format.0, 16 | 34));
+        let reactive_color = color.filter(|_| convert::reactive_enabled());
+        let made = match convert::record(list, render, convert::Kinds::of(map), &inputs, hit_tex.as_ref(), reactive_color, view()) {
+            Ok(m) => m,
+            Err(why) => return fallback(&why),
+        };
+        let [albedo, specular, normals, hit_out, reactive_out] = made;
+        return Some(Guides {
+            albedo,
+            specular,
+            normals,
+            roughness: None,
+            hit: hit_tex.map(|_| hit_out),
+            reactive: reactive_color.map(|_| reactive_out),
+            specular_mv,
+            packed: true,
+            converted: true,
+            _held: held,
+        });
+    }
+    let albedo = match slot_tex(map.albedo, "albedo") {
+        Ok(t) => t,
+        Err(why) => return fallback(&why),
+    };
+    let specular = match slot_tex(map.specular, "specular") {
+        Ok(t) => t,
+        Err(why) => return fallback(&why),
+    };
+    let normals = match slot_tex(map.normals, "normals") {
+        Ok(t) => t,
+        Err(why) => return fallback(&why),
+    };
+    let roughness = match map.roughness {
+        Roughness::Packed => None,
+        Roughness::Slot(s) | Roughness::Gloss(s) => match slot_tex(s, "roughness") {
+            Ok(t) => Some(t),
+            Err(why) => return fallback(&why),
+        },
+    };
+    let specular_mv = map.specular_motion.and_then(|s| slot_tex(s, "specular motion vectors").ok());
+    let hit = hit_tex.filter(|t| {
+        // SAFETY: live texture.
+        let desc = unsafe { t.GetDesc() };
+        desc.Width >= u64::from(render[0]) && desc.Height >= render[1]
+    });
+    Some(Guides {
+        albedo,
+        specular,
+        normals,
+        roughness,
+        hit,
+        reactive: None,
+        specular_mv,
+        packed: map.roughness == Roughness::Packed,
+        converted: false,
+        _held: held,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn constants(rows: [[f32; 4]; 4], inverse: [[f32; 4]; 4]) -> [u8; 480] {
-        let mut bytes = [0u8; 480];
-        for (at, block) in [(0, rows), (32, inverse)] {
-            for (i, v) in block.concat().iter().enumerate() {
-                bytes[(at + i) * 4..(at + i) * 4 + 4].copy_from_slice(&v.to_le_bytes());
-            }
-        }
-        bytes
+    #[test]
+    fn built_in_map_matches_default_gbuffer() {
+        let map = Map::parse(BUILT_IN).unwrap();
+        assert_eq!(map.pass, vec![29, 28, 28, 28, 34, 28]);
+        assert_eq!((map.albedo, map.specular, map.normals), (0, 2, 1));
+        assert_eq!((map.normals_kind, map.specular_kind, map.roughness), (Normals::Oct24, Specular::F0Squared, Roughness::Gloss(1)));
+        assert!(map.converts());
+        assert_eq!(map.roughness_slot(), 1);
     }
 
     #[test]
-    fn a_rotation_is_a_camera_and_anything_else_is_not() {
-        let (s, c) = (0.6f32, 0.8f32);
-        let rotation = [
-            [c, 0.0, -s, 0.0],
-            [0.0, 1.0, 0.0, 0.0],
-            [s, 0.0, c, 0.0],
-            [0.0, 0.0, 0.0, 1.0],
-        ];
-        let inverse = [
-            [c, 0.0, s, 0.0],
-            [0.0, 1.0, 0.0, 0.0],
-            [-s, 0.0, c, 0.0],
-            [0.0, 0.0, 0.0, 1.0],
-        ];
-        assert_eq!(
-            View::of_constants(&constants(rotation, inverse)),
-            Some(View {
-                world_to_view: rotation
-            })
-        );
-        // Not its inverse, scaled, translated, or nothing at all.
-        assert_eq!(View::of_constants(&constants(rotation, rotation)), None);
-        let mut scaled = rotation;
-        scaled[0][0] *= 2.0;
-        assert_eq!(View::of_constants(&constants(scaled, inverse)), None);
-        let mut moved = rotation;
-        moved[3][0] = 5.0;
-        assert_eq!(View::of_constants(&constants(moved, inverse)), None);
-        assert_eq!(View::of_constants(&[0u8; 480]), None);
-    }
-
-    #[test]
-    fn the_projection_puts_points_ahead_in_front() {
-        let (_, p) = matrices([3440, 1440], 0.1, 1000.0, 1.0);
-        // A point 10 ahead, as a row vector times the matrix: w is its distance, depth in 0..1.
-        let v = [0.0f32, 0.0, 10.0, 1.0];
-        let clip: Vec<f32> = (0..4)
-            .map(|c| (0..4).map(|r| v[r] * p[r * 4 + c]).sum())
-            .collect();
-        assert!((clip[3] - 10.0).abs() < 1e-4);
-        assert!(clip[2] / clip[3] > 0.0 && clip[2] / clip[3] < 1.0);
-        // Inverted planes (the title's): near maps to 1.
-        let (_, p) = matrices([3440, 1440], 1000.0, 0.1, 1.0);
-        let v = [0.0f32, 0.0, 0.1, 1.0];
-        let clip: Vec<f32> = (0..4)
-            .map(|c| (0..4).map(|r| v[r] * p[r * 4 + c]).sum())
-            .collect();
-        assert!((clip[2] / clip[3] - 1.0).abs() < 1e-3);
-    }
-
-    #[test]
-    fn a_switch_of_upscaler_is_told_once() {
-        // (Starts as neither.)
-        assert!(switching(false));
+    fn switching_triggers_reset_only_when_changing_mode() {
+        LAST_TAKEN.store(0, Relaxed);
+        assert!(!switching(true) && !switching(false));
+        took(false);
         assert!(!switching(false));
         assert!(switching(true));
+        took(true);
         assert!(!switching(true));
         assert!(switching(false));
+        LAST_TAKEN.store(0, Relaxed);
+    }
+
+    #[test]
+    fn default_rr_preset_is_f() {
+        assert_eq!(preset(), 6);
+    }
+
+    #[test]
+    fn view_world_to_view_maps_camera_position_to_origin() {
+        // 90-deg yaw rotation around Z: view_to_world rows, world_to_view = transpose.
+        let r = [
+            [0.0f32, -1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let inv = [
+            [0.0f32, 1.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let pos = [12.5f32, -34.25, 7.75];
+        let mut words = vec![0u32; 51];
+        for row in 0..4 {
+            for col in 0..4 {
+                words[row * 4 + col] = r[row][col].to_bits();
+                words[32 + row * 4 + col] = inv[row][col].to_bits();
+            }
+        }
+        words[16] = 1.0f32.to_bits();
+        words[21] = 1.0f32.to_bits();
+        words[48] = pos[0].to_bits();
+        words[49] = pos[1].to_bits();
+        words[50] = pos[2].to_bits();
+
+        let view = View::of_constants(&words).expect("valid camera constants");
+        let p = [pos[0], pos[1], pos[2], 1.0f32];
+        let mut transformed = [0.0f32; 4];
+        for j in 0..4 {
+            transformed[j] = (0..4).map(|i| p[i] * view.world_to_view[i][j]).sum();
+        }
+        for (actual, expected) in transformed.iter().zip([0.0f32, 0.0, 0.0, 1.0]) {
+            assert!((actual - expected).abs() < 1e-5, "got {transformed:?}");
+        }
     }
 }

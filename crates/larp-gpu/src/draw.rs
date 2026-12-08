@@ -2885,8 +2885,6 @@ impl State {
         if crate::host::host().is_none() {
             return;
         }
-        // Ray Reconstruction's G-buffer pass (`LARP_RR=1`, `crate::rr`).
-        crate::rr::bound(handles, depth);
         self.target_handles.clear();
         self.target_handles.extend_from_slice(handles);
         self.depth_handle = depth;
@@ -2925,8 +2923,13 @@ impl State {
         self.targets.clear();
         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
         rtvs.clear();
+        let collect_rr = crate::rr::gbuffer::active();
+        let mut gb_slots = if collect_rr { Vec::with_capacity(self.target_views.len()) } else { Vec::new() };
         for record in &self.target_views {
             let Some(texture) = crate::resource::host_resource(record.resource) else {
+                if collect_rr {
+                    gb_slots.push((0, 0));
+                }
                 // A typed null view (or a target without a host copy) still
                 // takes its slot: left out, the next live target would move
                 // into it and the pixel shader's outputs reach the wrong
@@ -2941,6 +2944,10 @@ impl State {
                 }
                 continue;
             };
+            if collect_rr {
+                let fmt = record.desc().map_or(0, |d| d.Format.0 as u32);
+                gb_slots.push((record.resource as usize, fmt));
+            }
             self.targets.push(record.resource as usize);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
@@ -2948,14 +2955,20 @@ impl State {
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
+        let mut gb_depth_fmt = 0u32;
         let dsv = self.depth_view.and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
             self.depth = record.resource as usize;
-            self.depth_state = depth_state(texture, record.depth_desc().as_ref());
+            let dd = record.depth_desc();
+            gb_depth_fmt = dd.as_ref().map_or(0, |d| d.Format.0 as u32);
+            self.depth_state = depth_state(texture, dd.as_ref());
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            Some(host.dsv(texture, record.depth_desc().as_ref()))
+            Some(host.dsv(texture, dd.as_ref()))
         });
+        if collect_rr {
+            crate::rr::gbuffer::bound(&gb_slots, self.depth, gb_depth_fmt);
+        }
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
         // SAFETY: an open list; the views were just made.
         unsafe {
@@ -4539,12 +4552,11 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
-        // Ray Reconstruction's camera (`crate::rr::View`, [`Self::rr_camera`]).
-        self.rr_camera(p);
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        self.observe_rr_dispatch(p);
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
         crate::cardzones::work_groups([x, y, z], p.stages.first().and_then(|s| s.translated().threads));
@@ -5614,33 +5626,79 @@ impl State {
         Some((D3D12_VIEWPORT { TopLeftX: left as f32, Width: width, ..base }, Some(scissor)))
     }
 
-    /// Ray Reconstruction's camera (`crate::rr::View`): the title's per-view constants (480
-    /// bytes), which the reflections' passes read at s1+152: the temporal resolve Darner #431
-    /// names ([`crate::rr::VIEW_SHADER`]), and, should that one not run (with the title's
-    /// reflection filter left out it does not), any compute pass of the same layout until a camera
-    /// is noted in the frame ([`crate::rr::camera_wanted`]; a block that is not a rotation is passed over).
-    fn rr_camera(&self, p: &HostPipeline) {
+    fn probe_view_words(
+        &self,
+        compute: bool,
+        slot: u8,
+        table_offset_dwords: u32,
+        byte_offset: u64,
+        count: usize,
+    ) -> Vec<u32> {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+            return Vec::new();
+        };
+        let Some(view) = crate::descriptor::view(table + u64::from(table_offset_dwords) * 4) else {
+            return Vec::new();
+        };
+        let want = (count * 4) as u64;
+        let addr = match view {
+            View::Constant(addr, size) => {
+                if byte_offset + want > u64::from(size) {
+                    return Vec::new();
+                }
+                addr
+            }
+            View::Placed(_, _, desc) => u64::from(desc[10]) | (u64::from(desc[11]) << 32),
+            _ => match crate::descriptor::host::buffer_range(&view) {
+                Some((addr, size)) if byte_offset + want <= size => addr,
+                _ => return Vec::new(),
+            },
+        };
+        let mut bytes = vec![0u8; count * 4];
+        if !crate::host::read_into((addr + byte_offset) as *const u8, &mut bytes) {
+            return Vec::new();
+        }
+        bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    }
+
+    fn resolve_table_resource(
+        &self,
+        compute: bool,
+        slot: u8,
+        offset_dwords: u32,
+    ) -> Option<(usize, ID3D12Resource, D3D12_RESOURCE_DESC)> {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+            return None;
+        };
+        let view = crate::descriptor::view(table + u64::from(offset_dwords) * 4)?;
+        let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+        let resource = match view {
+            View::Shader(r, _) | View::Unordered(r, ..) => r,
+            _ => return None,
+        };
+        let host_res = crate::resource::host_resource(resource as This)?;
+        // SAFETY: live D3D12 resource.
+        let desc = unsafe { host_res.GetDesc() };
+        Some((resource, host_res.clone(), desc))
+    }
+
+    fn observe_rr_dispatch(&self, p: &HostPipeline) {
         if !crate::rr::asked() {
             return;
         }
-        let named = p.stages.iter().any(|s| s.shader.hash == crate::rr::VIEW_SHADER);
-        if !named && !crate::rr::camera_wanted() {
-            return;
-        }
-        // (Another program's table may end before the slot: it is read only inside a bound heap.)
-        if let Some(Root::Table(table)) = self.roots_ref(true).get(1)
-            && let at = table + crate::rr::VIEW_AT * 4
-            && (named || self.heap_of(at).is_some())
-            && let Some(crate::descriptor::View::Constant(address, 480)) = crate::descriptor::view(at)
-        {
-            let mut bytes = [0u8; 480];
-            if crate::host::read_into(address as *const u8, &mut bytes) {
-                if named {
-                    crate::rr::note_view(&bytes);
-                } else {
-                    crate::rr::try_view(&bytes, p.stages.first().map_or("", |s| s.shader.hash.as_str()));
-                }
+        if p.stages.iter().any(|s| s.shader.hash == "71883e40620a567a") {
+            let words = self.probe_view_words(true, 1, 152, 0, 120);
+            if !words.is_empty() {
+                crate::rr::note_view(&words);
             }
+        }
+        if p.stages.iter().any(|s| s.shader.hash == "63381c3250b287fa")
+            && let Some((resource, _, _)) = self.resolve_table_resource(true, 1, 56)
+        {
+            crate::rr::note_hit_distance(resource);
         }
     }
 
@@ -7459,10 +7517,6 @@ impl State {
             ));
             return false;
         }
-        // Ray Reconstruction's camera (`crate::rr::View`, [`Self::rr_camera`]).
-        if kind == DISPATCH {
-            self.rr_camera(p);
-        }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
             why("arguments outside title buffers");
@@ -7565,6 +7619,9 @@ impl State {
         if !ran {
             why("prepare failed");
             return false;
+        }
+        if kind == DISPATCH {
+            self.observe_rr_dispatch(p);
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {

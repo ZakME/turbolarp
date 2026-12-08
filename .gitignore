@@ -1,0 +1,17 @@
+/target
+**/*.rs.bk
+
+# Prevent accidental commits of game, Windows, driver, or local runtime files
+*.exe
+*.dll
+*.rpf
+*.xvd
+*.dxil
+*.log
+*.cab
+*.msi
+*.local.env
+
+
+# local
+/target-share

@@ -13,12 +13,39 @@ multiply gives NaN for 0 x inf, and the NaNs showed up as:
   (`TL_PS_PBR_MATERIAL_STANDARD_WETNESS`), which does more reciprocal/sqrt math than the dry one.
 - a blocky, grid looking glow around bright highlights (sun glints on car glass, headlights, traffic lights). one NaN
   pixel takes a whole block with it at every bloom level, so the blocks double in size per level.
-- glass turning pink or frosted white.
+- glass turning pink or frosted white (some of it. the glass that kept coming back was the sampler thing below).
 - a dark vertical band in the sky and a thin one across the sun.
 
 the packaged launcher now uses `finite`: the zero guard stays only where a zero can actually meet an inf or a NaN
 (the same rule llvm's amdgpu backend uses for its own legacy multiply). no fps difference worth caring about and all
 of the above is fixed. `exact` also works and guards the sign of zero too. don't use `fast`.
+
+## white/pink glass, stretched ground, blocky shadows, dark skin, but only on some launches
+
+this one looked random: one launch fine, the next one the glass vase is glowing white, the snake tank is pink, the
+ground has stretched colour streaks, shadows are 16x16 blocks for the first seconds, or the character's face goes
+dark. gone at night for the glass. a fresh compile was always fine.
+
+cause: nvidia gives every distinct static sampler state a place in a table, first come first served, and bakes that
+place into a compiled pipeline and into its cached blob. larp compiles pipelines on a bunch of worker threads, so
+the order the 25 states get met in is different every launch, and the driver takes the cached blob anyway. so a
+pipeline loaded from cache samples through somebody else's sampler, no error. for the glass that meant the sun
+shadow lookup (`SampleCmp`) returned the raw depth from the shadow map instead of 0 or 1 (4 taps added up to 4 x the
+depth, like 1.86), so glass standing in shade got about half the sun in its "light scattered inside the glass"
+term. white vase, and pink where the glass has a tint. wrap/clamp getting swapped gives the ground streaks.
+
+fix: the sampler pins (`LARP_SAMPLER_PINS`, `crates/larp-gpu/src/pipeline/pins.rs`) were only on under wine. they
+make one tiny pipeline per sampler state, first thing, in a fixed order, so every state gets the same place every
+launch. they're on for windows now, and cached pipelines with static samplers get rebuilt once (first launch after
+this is slow, then back to normal). upstream larp fixed the same thing on its side later (`pipeline/samplers.rs`).
+
+how it got found, since the usual skip/bisect went nowhere (the glass shaders were fine, they were just being fed a
+broken sampler):
+
+- stripes: rebuild the shader so every 8 px stripe drops one lighting term, then read the stripes from the raw hdr
+  target of a captured frame, not from a screenshot (bloom and dlss smear them). that said "in-glass scatter".
+- debug stripes: make some stripes write the shader's own inputs (the constants it read, the shadow map texel, the
+  depth it compared) straight into the image. everything it was given was right and the comparison result was not.
 
 ## cube maps are read as cube arrays
 

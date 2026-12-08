@@ -694,6 +694,20 @@ pub(crate) fn pipeline_fresh(
     pipeline_in(None, name, kind, create, cached_blob)
 }
 
+thread_local! {
+    /// See [`unpinned_now`].
+    static UNPINNED_NOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the pipeline this thread makes next has a static sampler state
+/// with no pin at this start (`super::pins::all_pinned`): the driver gives
+/// such a state a place by the order this run's workers meet it, which the
+/// next start does not repeat, so the pipeline is compiled and no blob of it
+/// is used or kept; from the next start on the state has its pin.
+pub(crate) fn unpinned_now(on: bool) {
+    UNPINNED_NOW.set(on);
+}
+
 fn pipeline_in<T>(
     store: Option<&Store>,
     name: &str,
@@ -707,7 +721,12 @@ fn pipeline_in<T>(
     LAST.set((Outcome::None, 0));
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
+    // (its blob left unused and as it is, and none kept)
+    let unpinned = UNPINNED_NOW.get();
     let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
+        Found::Blob(_) if unpinned => {
+            ("its blob unused: a static sampler state with no pin at this start".to_owned(), false)
+        }
         Found::Blob(blob) => {
             let created = Instant::now();
             let made = {
@@ -782,6 +801,9 @@ fn pipeline_in<T>(
     });
     LAST.set((Outcome::Compiled, 0));
     let Some(store) = store else { return Ok(pso) };
+    if unpinned {
+        return Ok(pso);
+    }
     if let Some(blob) = host_blob(&pso, cached_blob) {
         LAST.set((Outcome::Compiled, blob.len() as u64));
         keep(store, name, blob, replace);

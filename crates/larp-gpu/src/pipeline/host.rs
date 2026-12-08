@@ -813,6 +813,13 @@ impl HostPipeline {
             bound.push(stage);
         }
         super::pins::note(&samplers);
+        // A static sampler state with no pin at this start: compiled, no blob
+        // used or kept.
+        super::blobs::unpinned_now(!super::pins::all_pinned(&samplers));
+        // On Windows the blobs of pipelines with static samplers written
+        // before the pins were made there hold the places of the runs that
+        // wrote them: named anew, once.
+        let pins_salt: &[u8] = if !samplers.is_empty() && super::pins::on() && !crate::host::on_vkd3d() { b"|pins1" } else { b"" };
         let root_blob = match serialize_root_signature(&params, &samplers, compute.is_some()) {
             Ok(blob) => blob,
             Err(e) => {
@@ -820,6 +827,7 @@ impl HostPipeline {
                 return None;
             }
         };
+        let name_root: Vec<u8> = [root_blob.as_slice(), pins_salt].concat();
         let make_root = || match create_root_signature(&host.device, &root_blob) {
             Ok(root) => Some(root),
             Err(e) => {
@@ -843,7 +851,7 @@ impl HostPipeline {
             )
         };
         if compute.is_some() {
-            let name = super::blobs::name("compute", &root_blob, &[code_slice(0)], "");
+            let name = super::blobs::name("compute", &name_root, &[code_slice(0)], "");
             // Only its blob's name is asked for (`super::blobs::naming`).
             if super::blobs::naming_noted(&name) {
                 return None;
@@ -947,7 +955,7 @@ impl HostPipeline {
             // "triangles": the stream names its topology (`mesh_pipeline`).
             let name = super::blobs::name(
                 "mesh triangles",
-                &root_blob,
+                &name_root,
                 &[code_slice(0), code_slice(1)],
                 &state,
             );
@@ -1010,13 +1018,13 @@ impl HostPipeline {
         let name = |gs: Option<&Vec<u8>>| match gs {
             Some(gs) => super::blobs::name(
                 "graphics rectangles",
-                &root_blob,
+                &name_root,
                 &[code_slice(0), code_slice(1), &gs[..]],
                 &state,
             ),
             None => super::blobs::name(
                 "graphics",
-                &root_blob,
+                &name_root,
                 &[code_slice(0), code_slice(1)],
                 &state,
             ),

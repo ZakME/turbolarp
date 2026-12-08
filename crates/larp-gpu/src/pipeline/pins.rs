@@ -1,4 +1,4 @@
-//! Sampler pins (`LARP_SAMPLER_PINS`, on unless `0`; under Wine only):
+//! Sampler pins (`LARP_SAMPLER_PINS`, on unless `0`):
 //! one small compute pipeline for every static sampler state the title's
 //! pipelines have used, made first, alone and in one order, right after
 //! the host device, and kept for the whole run. The NVIDIA driver then
@@ -58,13 +58,32 @@ pub(crate) type State = [u32; 10];
 
 const STATE_BYTES: usize = 40;
 
-/// `LARP_SAMPLER_PINS` (on unless `0`), under Wine only: on Windows the
-/// driver's own D3D12 path has no embedded samplers.
-fn on() -> bool {
+/// `LARP_SAMPLER_PINS` (on unless `0`). On Windows too: NVIDIA's D3D12
+/// driver also gives each static sampler state a place by the order the
+/// process first meets it and compiles the place into a pipeline and its
+/// cached blob, and it takes the blob in a later run whatever the places are
+/// then. A pipeline created from its blob then sampled through other
+/// samplers on the starts whose workers met the states in another order
+/// (measured: a shadow lookup's `SampleCmp` gave the texel's depth instead of
+/// the comparison, so shaded glass was lit by the sun; also stretched and
+/// tiled ground textures, blocky shadows at the start, dark skin).
+pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        crate::host::on_vkd3d() && std::env::var_os("LARP_SAMPLER_PINS").is_none_or(|v| v != "0")
-    })
+    *ON.get_or_init(|| std::env::var_os("LARP_SAMPLER_PINS").is_none_or(|v| v != "0"))
+}
+
+/// The states pinned at this start ([`make`]).
+static PINNED: OnceLock<HashSet<State>> = OnceLock::new();
+
+/// Whether every one of `samplers` has a pin made at this start: only then
+/// does the driver give its state the place the next start gives it too,
+/// and only then is the pipeline's blob used and kept
+/// (`super::blobs::unpinned_now`).
+pub(crate) fn all_pinned(samplers: &[D3D12_STATIC_SAMPLER_DESC]) -> bool {
+    if samplers.is_empty() || !on() {
+        return true;
+    }
+    PINNED.get().is_some_and(|p| samplers.iter().all(|d| p.contains(&state_of(d))))
 }
 
 /// A static sampler's state.
@@ -172,6 +191,7 @@ pub(crate) fn make(device: &ID3D12Device) {
     let states = std::fs::read(&path).map(|b| parse(&b)).unwrap_or_default();
     let began = Instant::now();
     let (mut made, mut longest) = (0usize, 0f64);
+    let mut pinned: HashSet<State> = HashSet::new();
     if !states.is_empty() {
         use windows::core::s;
         let plain = crate::host::compile(&source(false), s!("main"), s!("cs_5_1"));
@@ -189,6 +209,7 @@ pub(crate) fn make(device: &ID3D12Device) {
             match pin(device, s, code) {
                 Ok(p) => {
                     pins.push(p);
+                    pinned.insert(*s);
                     made += 1;
                 }
                 Err(e) => tracing::warn!(error = %e, state = ?s, "sampler pins: a pin was not made"),
@@ -210,6 +231,7 @@ pub(crate) fn make(device: &ID3D12Device) {
     {
         let _ = f.set_len(len - len % STATE_BYTES as u64);
     }
+    let _ = PINNED.set(pinned);
     *KNOWN.lock().unwrap_or_else(|e| e.into_inner()) = Some(Known { seen: states.iter().copied().collect(), file });
     tracing::info!(
         states = states.len(),

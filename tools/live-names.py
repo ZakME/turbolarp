@@ -18,6 +18,6 @@ if save and os.path.isdir(save):
                 names[f.split('.')[0]] = m.group(1).decode()
 for line in open(os.path.join(live, 'drawn.txt'), encoding='utf-8'):
     n, key = line.rstrip('\n').split('\t')
-    label = ' + '.join(f'{h}:{names.get(h, "?")}' for h in key.split('+'))
+    label = ' + '.join(f'{h}:{names.get(h, "?")}' for h in key.removeprefix('cs:').split('+'))
     if flt is None or flt.search(label):
         print(n, label)

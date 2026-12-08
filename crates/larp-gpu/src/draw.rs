@@ -3371,6 +3371,9 @@ impl State {
         }
         self.targets_used(list);
         crate::live::note(|| p.stages.iter().map(|s| s.shader.hash.as_str()).collect::<Vec<_>>().join("+"));
+        if let Some(hash) = crate::live::inspect_due(p.stages.iter().map(|s| s.shader.hash.as_str())) {
+            crate::live::inspect_write(&hash, &self.describe_views(false));
+        }
         if self.rr_gbuffer {
             if crate::rr::camera_scan_wanted() {
                 self.scan_gbuffer_camera(p);
@@ -4565,6 +4568,10 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        crate::live::note(|| format!("cs:{}", p.stages.iter().map(|s| s.shader.hash.as_str()).collect::<Vec<_>>().join("+")));
+        if let Some(hash) = crate::live::inspect_due(p.stages.iter().map(|s| s.shader.hash.as_str())) {
+            crate::live::inspect_write(&hash, &self.describe_views(true));
+        }
         self.observe_rr_dispatch(p);
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
@@ -5751,6 +5758,52 @@ impl State {
                 }
             }
         }
+    }
+
+    /// (local) The views bound now (`crate::live` inspect): per root slot, each table entry's view
+    /// (the title's words) and its host resource's description; root views and constants briefly.
+    fn describe_views(&self, compute: bool) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        let host_desc = |r: usize| -> String {
+            match crate::resource::host_resource(r as This) {
+                // SAFETY: a live host resource.
+                Some(h) => {
+                    let d = unsafe { h.GetDesc() };
+                    format!("host dim {} {}x{}x{} mips {} format {} flags {:#x}", d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Flags.0)
+                }
+                None => "no host resource".to_owned(),
+            }
+        };
+        for (slot, root) in self.roots_ref(compute).iter().enumerate() {
+            match root {
+                Root::Table(table) => {
+                    for entry in 0..48u64 {
+                        let Some(view) = crate::descriptor::view(table + entry * 32) else {
+                            continue;
+                        };
+                        let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+                        let line = match &view {
+                            View::Shader(r, w) => format!("srv words {w:?} | {}", host_desc(*r)),
+                            View::Unordered(r, _, w) => format!("uav words {w:?} | {}", host_desc(*r)),
+                            View::Constant(a, s) => format!("cbv {a:#x} size {s}"),
+                            View::Sampler(w) => format!("sampler {w:?}"),
+                            View::ConsoleSampler(w) => format!("console sampler {w:?}"),
+                            View::Placed(u, r, d) => format!("placed uav={u} res {r:?} view {d:?}"),
+                        };
+                        let _ = writeln!(out, "  slot {slot} dword {:3}: {line}", entry * 8);
+                    }
+                }
+                Root::View(a, s) => {
+                    let _ = writeln!(out, "  slot {slot}: root view {a:#x} size {s}");
+                }
+                Root::Constants(c) => {
+                    let _ = writeln!(out, "  slot {slot}: {} root constants", c.len());
+                }
+                Root::None => {}
+            }
+        }
+        out
     }
 
     fn observe_rr_dispatch(&self, p: &HostPipeline) {

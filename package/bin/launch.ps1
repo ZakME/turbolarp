@@ -49,7 +49,9 @@ $env:LARP_DS_TRIGGERS = '1'
 $env:LARP_PROMPTS = 'auto'
 $env:LARP_TRAINER = '1'
 # (fork) the perf fork's defaults
-$env:LARP_SHADER_LEGACY_MUL = 'fast'   # plain multiplies, ~+2 fps; 'exact' to go back (the shader cache keys on it)
+# 'fast' (plain multiplies) made 0 x inf a NaN: black wet ground, blocky glow on bright lights, pink/white glass,
+# bands in the sky. 'finite' keeps the zero guard only where a zero can meet an inf or a NaN (docs/findings.md).
+$env:LARP_SHADER_LEGACY_MUL = 'finite'   # the shader cache keys on it: the first launch after a change translates every shader again
 $env:LARP_HEAP_COALESCE = '0'          # heap write coalescer off (it made ~1 frame a second take ~50 ms)
 $env:LARP_SUBRENDER_WORKERS = '5'      # 5 recording threads, keeps the title's async compute
 $env:LARP_COMPUTE_QUEUE = '1'          # title compute lists on a real D3D12 compute queue

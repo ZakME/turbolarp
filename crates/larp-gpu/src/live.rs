@@ -3,8 +3,12 @@
 //! - `skip.txt`: shader hashes (16 hex digits each, anything else between them ignored); a draw or
 //!   dispatch with any of them in its pipeline is dropped, as with `LARP_SKIP_PIPELINES`, but the
 //!   list is re-read when the file changes.
-//! - `dump` (any content): the draws of the next half second are listed in `drawn.txt`, one line
-//!   per pipeline (its stages' hashes) with how many draws it had; the trigger file is removed.
+//! - `dump` (any content): the draws and dispatches of the next half second are listed in
+//!   `drawn.txt`, one line per pipeline (its stages' hashes, `cs:` for compute) with how many it
+//!   had; the trigger file is removed.
+//! - `inspect.txt`: shader hashes; the next draw or dispatch of each writes the views it has bound
+//!   (root slot, table entry, the title's view words, the host resource's format, size and levels)
+//!   to `inspected.txt`, for its first 8 runs after each change of the file.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -16,6 +20,12 @@ static SKIP: RwLock<Vec<String>> = RwLock::new(Vec::new());
 static ANY_SKIP: AtomicBool = AtomicBool::new(false);
 static DUMPING: AtomicBool = AtomicBool::new(false);
 static DRAWN: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
+static INSPECT: RwLock<Vec<String>> = RwLock::new(Vec::new());
+static ANY_INSPECT: AtomicBool = AtomicBool::new(false);
+static INSPECTED: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
+/// Runs of each inspected hash written (a pass run once per level, say, is seen at each).
+const INSPECT_RUNS: u32 = 8;
+static DIR: OnceLock<PathBuf> = OnceLock::new();
 
 pub(crate) fn start() {
     static STARTED: OnceLock<()> = OnceLock::new();
@@ -24,6 +34,7 @@ pub(crate) fn start() {
             return;
         };
         let _ = std::fs::create_dir_all(&dir);
+        let _ = DIR.set(dir.clone());
         tracing::info!(dir = %dir.display(), "live controls: skip.txt and dump read every 300 ms (local)");
         let _ = std::thread::Builder::new().name("larp live".into()).spawn(move || poll(&dir));
     });
@@ -38,6 +49,7 @@ fn hashes_in(text: &str) -> Vec<String> {
 
 fn poll(dir: &std::path::Path) {
     let mut last: Option<String> = None;
+    let mut last_inspect: Option<String> = None;
     loop {
         std::thread::sleep(Duration::from_millis(300));
         let text = std::fs::read_to_string(dir.join("skip.txt")).unwrap_or_default();
@@ -47,6 +59,15 @@ fn poll(dir: &std::path::Path) {
             ANY_SKIP.store(!list.is_empty(), Relaxed);
             *SKIP.write().unwrap_or_else(|e| e.into_inner()) = list;
             last = Some(text);
+        }
+        let text = std::fs::read_to_string(dir.join("inspect.txt")).unwrap_or_default();
+        if last_inspect.as_deref() != Some(text.as_str()) {
+            let list = hashes_in(&text);
+            tracing::info!(count = list.len(), "live controls: inspect list read (local)");
+            INSPECTED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            ANY_INSPECT.store(!list.is_empty(), Relaxed);
+            *INSPECT.write().unwrap_or_else(|e| e.into_inner()) = list;
+            last_inspect = Some(text);
         }
         let trigger = dir.join("dump");
         if trigger.exists() {
@@ -63,6 +84,45 @@ fn poll(dir: &std::path::Path) {
             tracing::info!(pipelines = rows.len(), "live controls: drawn.txt written (local)");
         }
     }
+}
+
+/// The first of `hashes` the inspect list names that has had fewer than `INSPECT_RUNS` runs
+/// written since the list last changed (counted).
+pub(crate) fn inspect_due<'a>(hashes: impl Iterator<Item = &'a str>) -> Option<String> {
+    if !ANY_INSPECT.load(Relaxed) {
+        return None;
+    }
+    let list = INSPECT.read().unwrap_or_else(|e| e.into_inner());
+    let mut done = INSPECTED.lock().unwrap_or_else(|e| e.into_inner());
+    for h in hashes {
+        if !list.iter().any(|x| x == h) {
+            continue;
+        }
+        match done.iter_mut().find(|(x, _)| x == h) {
+            Some((_, n)) if *n >= INSPECT_RUNS => {}
+            Some((_, n)) => {
+                *n += 1;
+                return Some(h.to_owned());
+            }
+            None => {
+                done.push((h.to_owned(), 1));
+                return Some(h.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Appends an inspected pipeline's views to `inspected.txt`.
+pub(crate) fn inspect_write(hash: &str, text: &str) {
+    let Some(dir) = DIR.get() else {
+        return;
+    };
+    use std::io::Write as _;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("inspected.txt")) {
+        let _ = writeln!(f, "== {hash}\n{text}");
+    }
+    tracing::info!(hash, "live controls: inspected (local)");
 }
 
 /// Whether the live list names `hash`.

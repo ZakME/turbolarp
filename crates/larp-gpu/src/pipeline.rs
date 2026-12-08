@@ -837,6 +837,11 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
 }
 
 fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
+    // (local) The live list (`crate::live`), re-read while the game runs.
+    crate::live::start();
+    if let Some(shader) = shaders.iter().find(|shader| crate::live::skipped(&shader.hash)) {
+        return Some(shader.hash.as_str());
+    }
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     let hashes = HASHES.get_or_init(|| {
         let value = std::env::var("LARP_SKIP_PIPELINES").unwrap_or_default();

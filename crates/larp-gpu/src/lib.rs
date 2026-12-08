@@ -91,6 +91,7 @@ mod display_awake;
 mod host;
 pub mod nvapi;
 mod indirect;
+mod live;
 pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;

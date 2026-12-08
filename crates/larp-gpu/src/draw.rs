@@ -3370,6 +3370,7 @@ impl State {
             return false;
         }
         self.targets_used(list);
+        crate::live::note(|| p.stages.iter().map(|s| s.shader.hash.as_str()).collect::<Vec<_>>().join("+"));
         if self.rr_gbuffer {
             if crate::rr::camera_scan_wanted() {
                 self.scan_gbuffer_camera(p);

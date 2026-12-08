@@ -7,7 +7,8 @@
 # game's saves and settings, and the log stay there too: cache\, data\, logs\play.log (written anew at
 # each launch).
 param([switch]$Intro, [switch]$SeriesS, [switch]$NoRR, [switch]$RR, [switch]$CardTimes, [switch]$SubmitAB, [switch]$Timeline,
-      [switch]$FrameLog, [switch]$ShaderSave, [switch]$NativeF16, [switch]$F16AB, [switch]$HeapIndexAB)
+      [switch]$FrameLog, [switch]$ShaderSave, [switch]$NativeF16, [switch]$F16AB, [switch]$HeapIndexAB,
+      [switch]$Live)
 $ErrorActionPreference = 'Stop'
 $bin = $PSScriptRoot
 $here = Split-Path -Parent $bin
@@ -106,6 +107,10 @@ if ($FrameLog) { $env:LARP_FRAME_LOG = Join-Path $logs 'frames.csv' }
 # (local) -ShaderSave: every shader the run uses, as the console gave it (.cdxil) and as translated (.dxil), into
 # shader-save\ beside this package, for working on the heaviest ones offline.
 if ($ShaderSave) { $env:LARP_SHADER_SAVE = Join-Path $here 'shader-save' }
+# (local) -Live (series-x-live.cmd): live controls in the live folder, for finding the shader behind a broken look
+# while playing: a file named dump lists the next half second's draws in drawn.txt, and skip.txt (shader hashes)
+# drops those draws, re-read every 300 ms. tools\live-names.py names the hashes from a -ShaderSave folder.
+if ($Live) { $env:LARP_LIVE_DIR = Join-Path $here 'live' }
 # (local) -NativeF16: the console's half-precision math as native 16-bit shader ops (larp PR #759) instead of
 # converting each half to and from 32-bit. Offline on the 17 heaviest shaders: f8425d3c -59% instructions,
 # 71883e40 -21%, the phase 67 mesh shaders -11%. The shader cache keys on it: the first launch either way after a

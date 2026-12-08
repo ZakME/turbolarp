@@ -258,12 +258,14 @@ fn record_probe(frame: u64, slots: &[Slot], depth_resource: usize, depth_format:
 }
 
 /// Inspects an `OMSetRenderTargets` binding with `(resource_address, rtv_view_format)` per slot.
-pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format: u32) {
+/// (local) True when it is the G-buffer pass Ray Reconstruction reads.
+pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format: u32) -> bool {
     let want_rr = super::asked() && matches!(super::map(), Some(Ok(_)));
     let want_probe = probe_frames();
     if !want_rr && want_probe.is_none() {
-        return;
+        return false;
     }
+    let mut matched = false;
     let count = slots.len().min(MAX_SLOTS);
     let mut resolved = [Slot::EMPTY; MAX_SLOTS];
     for (dst, &(resource, view_format)) in resolved[..count].iter_mut().zip(&slots[..count]) {
@@ -311,6 +313,7 @@ pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format:
             slot_count: count,
             size,
         });
+        matched = true;
     }
     if let Some(frames) = want_probe && crate::dlss::evaluated_count() > 0 {
         let mut formats = [0u32; MAX_SLOTS];
@@ -320,6 +323,7 @@ pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format:
         let key = pass_key(&formats[..count]);
         record_probe(frame, resolved_slice, depth_resource, depth_format, &key, frames);
     }
+    matched
 }
 
 #[cfg(test)]

@@ -21,6 +21,23 @@ const HIT_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16_FLOAT;
 const REACTIVE_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8_UNORM;
 const GROUP: u32 = 8;
 
+/// (local) `LARP_RR_HIT_MISS`: the hit distance given where the game's has none (below 0 or 0:
+/// no ray, a miss, or a ray not traced); the game's own filters take 10000 there (the default).
+fn hit_miss() -> f32 {
+    static V: OnceLock<f32> = OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("LARP_RR_HIT_MISS").ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(10000.0)
+    })
+}
+
+/// (local) `LARP_RR_GUIDE_TEST`: `1` wrong guides on purpose (flat grey albedo, flat normals,
+/// roughness 1); `2` the reactive mask 1 everywhere (Ray Reconstruction takes the current frame alone,
+/// so its frames should alias and shimmer). To see that its output is what reaches the screen.
+fn guide_test() -> u32 {
+    static V: OnceLock<u32> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("LARP_RR_GUIDE_TEST").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
 pub(super) fn reactive_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -54,7 +71,9 @@ impl Kinds {
 
     fn defines(&self) -> String {
         format!(
-            "#define OCT24 {}\n#define ROUGH_CHANNEL {}\n#define GLOSS {}\n#define SPECULAR {}\n#define UNWRITTEN {:?}\n",
+            "#define GUIDE_TEST {}\n#define HIT_MISS {:?}\n#define OCT24 {}\n#define ROUGH_CHANNEL {}\n#define GLOSS {}\n#define SPECULAR {}\n#define UNWRITTEN {:?}\n",
+            guide_test(),
+            hit_miss(),
             u32::from(self.oct24),
             self.rough_channel,
             u32::from(self.gloss),
@@ -134,6 +153,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         uint2 hit_size;
         hit_in.GetDimensions(hit_size.x, hit_size.y);
         hit_distance = hit_in[min(id.xy * hit_size / uint2(width, height), hit_size - 1)];
+        hit_distance = hit_distance > 0.0 ? min(hit_distance, 60000.0) : HIT_MISS;
     }
     hit_out[id.xy] = hit_distance;
     if ((flags & 2u) != 0u) {
@@ -141,6 +161,9 @@ void main(uint3 id : SV_DispatchThreadID) {
         float3 safe = all(isfinite(c)) ? max(c, 0.0) : float3(0.0, 0.0, 0.0);
         float luma = dot(safe, float3(0.2126, 0.7152, 0.0722));
         reactive_out[id.xy] = saturate((luma - 4.0) / 12.0) * 0.85;
+#if GUIDE_TEST == 2
+        reactive_out[id.xy] = 1.0;
+#endif
     }
     float4 normal_texel = normals_in[id.xy];
     float3 albedo = albedo_in[id.xy].rgb;
@@ -178,6 +201,11 @@ void main(uint3 id : SV_DispatchThreadID) {
     albedo_out[id.xy] = float4(albedo, 1.0);
     specular_out[id.xy] = float4(specular, 1.0);
     normals_out[id.xy] = float4(n, roughness);
+#if GUIDE_TEST == 1
+    albedo_out[id.xy] = float4(0.5, 0.5, 0.5, 1.0);
+    specular_out[id.xy] = float4(0.04, 0.04, 0.04, 1.0);
+    normals_out[id.xy] = float4(0.0, 0.0, 1.0, 1.0);
+#endif
 }
 "#;
 

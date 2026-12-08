@@ -30,7 +30,7 @@ static USED: AtomicU64 = AtomicU64::new(0);
 static FELL_BACK: AtomicU64 = AtomicU64::new(0);
 static LAST_TAKEN: AtomicU8 = AtomicU8::new(0);
 static SWITCHES: AtomicU64 = AtomicU64::new(0);
-static HIT: Mutex<Option<(usize, u64)>> = Mutex::new(None);
+static HIT: Mutex<Option<(usize, u64, u8)>> = Mutex::new(None);
 static VIEW: Mutex<Option<View>> = Mutex::new(None);
 
 fn env_flag(name: &str) -> Option<bool> {
@@ -66,7 +66,33 @@ pub fn asked() -> bool {
     }
 }
 
+/// (local) `LARP_RR_AB=N`: Ray Reconstruction and DLSS SR take turns every N seconds in one run
+/// (the title's denoiser patches stay as the start made them), each change said with the time,
+/// to compare the two on the same frames. Started at the first `ready` call.
+fn start_ab() {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    STARTED.get_or_init(|| {
+        let Some(secs) = std::env::var("LARP_RR_AB").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&s| s > 0) else {
+            return;
+        };
+        let spawned = std::thread::Builder::new().name("larp rr ab".into()).spawn(move || {
+            let mut on = true;
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(secs));
+                on = !on;
+                ask(Some(on));
+                tracing::info!(phase = if on { "RR" } else { "SR" }, "Ray Reconstruction ab: switched (local)");
+            }
+        });
+        if spawned.is_ok() {
+            ask(Some(true));
+            tracing::info!(secs, phase = "RR", "Ray Reconstruction ab: started (local)");
+        }
+    });
+}
+
 pub(crate) fn ready() -> bool {
+    start_ab();
     asked() && crate::dlss::rr_available() && !GIVEN_UP.load(Relaxed)
 }
 
@@ -323,6 +349,11 @@ impl View {
 }
 
 pub(crate) fn note_view(words: &[u32]) {
+    if camera_scan_wanted() && words.len() >= 51 {
+        let mut r = [0u32; 51];
+        r.copy_from_slice(&words[..51]);
+        *SCAN_REF.lock().unwrap_or_else(|e| e.into_inner()) = Some((r, crate::queue::presented() + 1));
+    }
     if let Some(view) = View::of_constants(words) {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -332,8 +363,164 @@ pub(crate) fn note_view(words: &[u32]) {
     }
 }
 
-pub(crate) fn note_hit_distance(resource: usize) {
-    *HIT.lock().unwrap_or_else(|e| e.into_inner()) = Some((resource, crate::queue::presented() + 1));
+/// (local) `LARP_RR_HIT_SOURCE=930`: the hit distance from where #930 took it (t331, the depth of
+/// the ray's start) instead of t388.
+pub(crate) fn hit_source_930() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_RR_HIT_SOURCE").is_ok_and(|v| v.trim() == "930"))
+}
+
+/// (local) The frame the G-buffer pass last gave the camera.
+static GBUFFER_VIEW_FRAME: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn gbuffer_camera_wanted() -> bool {
+    asked() && GBUFFER_VIEW_FRAME.load(Relaxed) != crate::queue::presented() + 1
+}
+
+/// (local) A G-buffer draw's 480-byte constants: taken as the camera if they are one.
+pub(crate) fn note_gbuffer_view(words: &[u32]) -> bool {
+    if View::of_constants(words).is_none() {
+        return false;
+    }
+    GBUFFER_VIEW_FRAME.store(crate::queue::presented() + 1, Relaxed);
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Relaxed) {
+        tracing::info!("Ray Reconstruction: camera from the G-buffer pass (local)");
+    }
+    note_view(words);
+    true
+}
+
+/// (local) `rank`: lower is nearer the trace; a frame keeps the lowest it saw.
+pub(crate) fn note_hit_distance(resource: usize, from: &str, rank: u8) {
+    static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    {
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if !said.iter().any(|s| s == from) {
+            tracing::info!(resource = format_args!("{resource:#x}"), from, "Ray Reconstruction: hit distance source seen (local)");
+            said.push(from.to_owned());
+        }
+    }
+    let now = crate::queue::presented() + 1;
+    let mut hit = HIT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, frame, kept)) = *hit
+        && frame == now
+        && kept < rank
+    {
+        return;
+    }
+    *hit = Some((resource, now, rank));
+}
+
+/// (local) `LARP_RR_CAMERA_SCAN=1`: the camera block's first 51 words as the temporal resolve last
+/// had them (with the frame), what G-buffer draws were searched against, the draws searched, and
+/// each place the rotation was found (with how often and the first draw's shaders).
+static SCAN_REF: Mutex<Option<([u32; 51], u64)>> = Mutex::new(None);
+static SCANNED: AtomicU64 = AtomicU64::new(0);
+static SCAN_FOUND: Mutex<Vec<(String, u64, String)>> = Mutex::new(Vec::new());
+const SCAN_DRAWS: u64 = 20_000;
+
+pub(crate) fn camera_scan_wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_flag("LARP_RR_CAMERA_SCAN") == Some(true))
+}
+
+/// The reference: rotation rows (12 floats) and the position (3), if taken in the last 2 frames.
+pub(crate) fn scan_reference() -> Option<[f32; 15]> {
+    let (words, frame) = (*SCAN_REF.lock().unwrap_or_else(|e| e.into_inner()))?;
+    if (crate::queue::presented() + 1).saturating_sub(frame) > 2 {
+        return None;
+    }
+    let mut r = [0f32; 15];
+    for (i, v) in r[..12].iter_mut().enumerate() {
+        *v = f32::from_bits(words[i]);
+    }
+    for i in 0..3 {
+        r[12 + i] = f32::from_bits(words[48 + i]);
+    }
+    Some(r)
+}
+
+pub(crate) fn scan_budget() -> bool {
+    let n = SCANNED.fetch_add(1, Relaxed) + 1;
+    if n == SCAN_DRAWS {
+        let found = SCAN_FOUND.lock().unwrap_or_else(|e| e.into_inner());
+        tracing::info!(draws = n, places = found.len(), "Ray Reconstruction camera scan: done (local)");
+        for (place, count, hash) in found.iter() {
+            tracing::info!(count, first_draw = %hash, "Ray Reconstruction camera scan: {place} (local)");
+        }
+    }
+    n < SCAN_DRAWS
+}
+
+/// Searches `size` bytes (at most 8 KiB) of constants at `address` for the reference rotation, rows
+/// of 4 as the temporal resolve has it or transposed, and for the position.
+pub(crate) fn scan_constants(address: u64, size: u64, reference: &[f32; 15], place: &str, hash: &str) {
+    if address == 0 || size < 48 {
+        return;
+    }
+    let len = size.min(8192) as usize / 4 * 4;
+    let mut bytes = vec![0u8; len];
+    if !crate::host::read_into(address as *const u8, &mut bytes) {
+        return;
+    }
+    let w: Vec<f32> = bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
+    let mut hits = Vec::new();
+    for k in 0..w.len() {
+        if k + 11 < w.len() {
+            if (0..3).all(|i| (0..3).all(|j| near(w[k + 4 * i + j], reference[4 * i + j]))) {
+                hits.push(format!("rotation rows at byte {:#x}", k * 4));
+            }
+            if (0..3).all(|i| (0..3).all(|j| near(w[k + 4 * j + i], reference[4 * i + j]))) {
+                hits.push(format!("rotation transposed at byte {:#x}", k * 4));
+            }
+        }
+        if k + 2 < w.len() && reference[12..].iter().any(|v| v.abs() > 1.0) && (0..3).all(|i| (w[k + i] - reference[12 + i]).abs() < 0.05) {
+            hits.push(format!("position at byte {:#x}", k * 4));
+        }
+    }
+    if hits.is_empty() {
+        return;
+    }
+    let mut found = SCAN_FOUND.lock().unwrap_or_else(|e| e.into_inner());
+    for h in hits {
+        let key = format!("{place} (size {size:#x}): {h}");
+        if let Some(e) = found.iter_mut().find(|e| e.0 == key) {
+            e.1 += 1;
+        } else if found.len() < 200 {
+            tracing::info!(first_draw = %hash, "Ray Reconstruction camera scan: new place {key} (local)");
+            found.push((key, 1, hash.to_owned()));
+        }
+    }
+}
+
+/// (local) Gathers so far, and how many had the hit distance and the camera view: said at the
+/// 300th gather and every 3000th, to see what Ray Reconstruction really gets.
+static GATHERS: AtomicU64 = AtomicU64::new(0);
+static WITH_HIT: AtomicU64 = AtomicU64::new(0);
+static WITH_VIEW: AtomicU64 = AtomicU64::new(0);
+
+fn count_inputs(hit: Option<&ID3D12Resource>) {
+    let n = GATHERS.fetch_add(1, Relaxed) + 1;
+    if let Some(tex) = hit {
+        if WITH_HIT.fetch_add(1, Relaxed) == 0 {
+            // SAFETY: live D3D12 resource.
+            let desc = unsafe { tex.GetDesc() };
+            tracing::info!(format = desc.Format.0, size = ?[desc.Width, u64::from(desc.Height)], "Ray Reconstruction: hit distance first passed (local)");
+        }
+    }
+    if view().is_some() {
+        WITH_VIEW.fetch_add(1, Relaxed);
+    }
+    if n == 300 || n.is_multiple_of(3000) {
+        tracing::info!(
+            gathers = n,
+            with_hit_distance = WITH_HIT.load(Relaxed),
+            with_camera = WITH_VIEW.load(Relaxed),
+            "Ray Reconstruction: inputs (local)"
+        );
+    }
 }
 
 pub(crate) fn view() -> Option<View> {
@@ -463,14 +650,24 @@ pub(crate) fn gather(
     let mut hit_tex = None;
     if env_flag("LARP_RR_HIT").or_else(|| env_flag("DARNER_RR_HIT")) != Some(false) {
         let noted = *HIT.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((res, frame)) = noted
+        if let Some((res, frame, _)) = noted
             && now.saturating_sub(frame) <= FRESH_FRAMES
             && let Ok(tex) = prepared_texture(list, res, "specular hit distance", &mut held, [1, 1])
-            && matches!(unsafe { tex.GetDesc() }.Format.0 as u32, 41 | 54)
         {
-            hit_tex = Some(tex);
+            // (local) Float formats a Texture2D<float> view reads .x of: R32/R16 (t331), and the
+            // two- and four-channel ones t388 may be.
+            let format = unsafe { tex.GetDesc() }.Format.0 as u32;
+            if matches!(format, 41 | 54 | 16 | 34 | 2 | 10) {
+                hit_tex = Some(tex);
+            } else {
+                static SAID: AtomicBool = AtomicBool::new(false);
+                if !SAID.swap(true, Relaxed) {
+                    tracing::warn!(format, "Ray Reconstruction: hit distance texture in a format not read (local)");
+                }
+            }
         }
     }
+    count_inputs(hit_tex.as_ref());
     let mut slot_tex = |slot: usize, name: &str| -> Result<ID3D12Resource, String> {
         let addr = bound.slot(slot).ok_or_else(|| format!("{name}: slot {slot} missing"))?;
         prepared_texture(list, addr, name, &mut held, render)

@@ -357,6 +357,8 @@ pub(crate) struct State {
     /// The bound targets as one number, for the zones of the card's time
     /// (`crate::cardzones::mark`): another set, another zone.
     targets_key: u64,
+    /// (local) The bound targets are Ray Reconstruction's G-buffer pass (`crate::rr::gbuffer::bound`).
+    rr_gbuffer: bool,
     /// What the bound depth view needs of its texture ([`depth_state`]):
     /// `DEPTH_WRITE` or `DEPTH_READ`.
     depth_state: u32,
@@ -2428,6 +2430,7 @@ impl State {
             targets,
             depth,
             targets_key,
+            rr_gbuffer,
             depth_state,
             targets_noted,
             topology,
@@ -2490,6 +2493,7 @@ impl State {
         targets.reuse();
         *depth = 0;
         *targets_key = 0;
+        *rr_gbuffer = false;
         *depth_state = 0;
         *targets_noted = None;
         *topology = 0;
@@ -2966,9 +2970,7 @@ impl State {
             crate::capture::note_target(record.resource);
             Some(host.dsv(texture, dd.as_ref()))
         });
-        if collect_rr {
-            crate::rr::gbuffer::bound(&gb_slots, self.depth, gb_depth_fmt);
-        }
+        self.rr_gbuffer = collect_rr && crate::rr::gbuffer::bound(&gb_slots, self.depth, gb_depth_fmt);
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
         // SAFETY: an open list; the views were just made.
         unsafe {
@@ -3368,6 +3370,12 @@ impl State {
             return false;
         }
         self.targets_used(list);
+        if self.rr_gbuffer {
+            if crate::rr::camera_scan_wanted() {
+                self.scan_gbuffer_camera(p);
+            }
+            self.take_gbuffer_camera();
+        }
         #[cfg(feature = "diagnostics")]
         {
             use std::hash::{Hash, Hasher};
@@ -5685,6 +5693,65 @@ impl State {
         Some((resource, host_res.clone(), desc))
     }
 
+    /// (local) `LARP_RR_CAMERA_SCAN=1`: on a G-buffer draw, the constant buffers it has bound (root
+    /// tables' first 64 entries, root views) searched for the camera rotation `crate::rr` last took
+    /// from the temporal resolve (`crate::rr::scan_constants` says where it sits).
+    fn scan_gbuffer_camera(&self, p: &HostPipeline) {
+        let Some(reference) = crate::rr::scan_reference() else {
+            return;
+        };
+        if !crate::rr::scan_budget() {
+            return;
+        }
+        let hash = p.stages.iter().map(|s| s.shader.hash.as_str()).collect::<Vec<_>>().join("+");
+        for (slot, root) in self.graphics.iter().enumerate() {
+            match root {
+                Root::Table(table) => {
+                    for entry in 0..64u64 {
+                        if let Some(View::Constant(address, size)) = crate::descriptor::view(table + entry * 32) {
+                            let place = format!("slot {slot} table dword {}", entry * 8);
+                            crate::rr::scan_constants(address, u64::from(size), &reference, &place, &hash);
+                        }
+                    }
+                }
+                Root::View(address, size) => {
+                    let place = format!("slot {slot} root view");
+                    crate::rr::scan_constants(*address, if *size == 0 { 4096 } else { *size }, &reference, &place, &hash);
+                }
+                Root::Constants(_) | Root::None => {}
+            }
+        }
+    }
+
+    /// (local) Ray Reconstruction's camera from the G-buffer pass: its draws bind the view's 480 bytes
+    /// of constants (the block the reflections' temporal resolve has, at another table place per
+    /// material shader; `LARP_RR_CAMERA_SCAN` found it), taken from the first draw of a frame that
+    /// has a block passing `crate::rr::View::of_constants`. The denoiser patches can stop the
+    /// temporal resolve, which was the only place #930 took it from.
+    fn take_gbuffer_camera(&self) {
+        if !crate::rr::gbuffer_camera_wanted() {
+            return;
+        }
+        for root in &self.graphics {
+            let Root::Table(table) = root else {
+                continue;
+            };
+            for entry in 0..64u64 {
+                let Some(View::Constant(address, 480)) = crate::descriptor::view(table + entry * 32) else {
+                    continue;
+                };
+                let mut bytes = [0u8; 480];
+                if !crate::host::read_into(address as *const u8, &mut bytes) {
+                    continue;
+                }
+                let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                if crate::rr::note_gbuffer_view(&words) {
+                    return;
+                }
+            }
+        }
+    }
+
     fn observe_rr_dispatch(&self, p: &HostPipeline) {
         if !crate::rr::asked() {
             return;
@@ -5695,10 +5762,32 @@ impl State {
                 crate::rr::note_view(&words);
             }
         }
-        if p.stages.iter().any(|s| s.shader.hash == "63381c3250b287fa")
-            && let Some((resource, _, _)) = self.resolve_table_resource(true, 1, 56)
-        {
-            crate::rr::note_hit_distance(resource);
+        // (local) The hit distance: t388 (x = metres along the reflection ray, below 0 no ray or a
+        // miss), at (root slot 1, table dword) in the passes that read it, first ones first: the
+        // screen-space resolve's is the traced one; later passes bind other textures there (the
+        // spatial filter's output keeps it negated where valid). #930 took dword 56 of the spatial
+        // filter, which is t331, the depth of the ray's start (`LARP_RR_HIT_SOURCE=930`).
+        const HIT_READERS: [(&str, u32); 5] = [
+            ("130d3d04172e5456", 64), // ResolveScreenSpace
+            ("4be59685cba35bdf", 64), // ResolveScreenSpace_GBufferSSR
+            ("63381c3250b287fa", 16), // SpatialFilter_Std
+            ("ff6fdf23ce0b9048", 16), // SpatialFilter
+            ("71883e40620a567a", 16), // TemporalResolve2_Opaque_FrameStatistics
+        ];
+        if crate::rr::hit_source_930() {
+            if p.stages.iter().any(|s| s.shader.hash == "63381c3250b287fa")
+                && let Some((resource, _, _)) = self.resolve_table_resource(true, 1, 56)
+            {
+                crate::rr::note_hit_distance(resource, "63381c3250b287fa t331", 0);
+            }
+        } else {
+            for (rank, (hash, dword)) in HIT_READERS.into_iter().enumerate() {
+                if p.stages.iter().any(|s| s.shader.hash == hash)
+                    && let Some((resource, _, _)) = self.resolve_table_resource(true, 1, dword)
+                {
+                    crate::rr::note_hit_distance(resource, hash, rank as u8);
+                }
+            }
         }
     }
 

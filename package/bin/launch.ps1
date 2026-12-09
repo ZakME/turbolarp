@@ -8,7 +8,7 @@
 # each launch).
 param([switch]$Intro, [switch]$SeriesS, [switch]$NoRR, [switch]$RR, [switch]$CardTimes, [switch]$SubmitAB, [switch]$Timeline,
       [switch]$FrameLog, [switch]$ShaderSave, [switch]$NativeF16, [switch]$F16AB, [switch]$HeapIndexAB,
-      [switch]$Live, [string]$Replace)
+      [switch]$Live, [string]$Replace, [switch]$FgDump)
 $ErrorActionPreference = 'Stop'
 $bin = $PSScriptRoot
 $here = Split-Path -Parent $bin
@@ -117,6 +117,9 @@ if ($Live) { $env:LARP_LIVE_DIR = Join-Path $here 'live' }
 # make it a full copy of bin\shader-replace plus the test shaders, it is read once per run). With -Live, a hash put
 # in live\stock.txt flips that shader back to the translation while playing.
 if ($Replace) { $env:LARP_SHADER_REPLACE = $Replace }
+# -FgDump (series-x-fgdump.cmd): what frame generation is given, dumped into the fgdump folder (LARP_FG_DUMP). A file
+# named "now" there dumps the next 4 frames; a file params.txt there changes what the generator is told, live.
+if ($FgDump) { $env:LARP_FG_DUMP = Join-Path $here 'fgdump' }
 # (local) -NativeF16: the console's half-precision math as native 16-bit shader ops (larp PR #759) instead of
 # converting each half to and from 32-bit. Offline on the 17 heaviest shaders: f8425d3c -59% instructions,
 # 71883e40 -21%, the phase 67 mesh shaders -11%. The shader cache keys on it: the first launch either way after a

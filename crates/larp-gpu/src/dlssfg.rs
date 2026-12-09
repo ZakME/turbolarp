@@ -1595,6 +1595,9 @@ struct Evaluation<'a> {
     /// The colour without the interface (`crate::hudless`), read as
     /// `DLSSG.HUDLess`; none: the input stays empty.
     hudless: Option<&'a ID3D12Resource>,
+    /// The motion vectors dilated (`crate::fgdilate`), if they were: read in
+    /// place of the title's.
+    dilated: Option<&'a ID3D12Resource>,
 }
 
 /// Evaluates NGX's generated frame `index` (from 1) on `list`; the result
@@ -1611,7 +1614,7 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
     let _held = crate::dlss::lock();
     map.set_resource(c"DLSSG.Backbuffer", e.pictures.kept.as_raw());
-    map.set_resource(c"DLSSG.MVecs", inputs.copies.vectors.as_raw());
+    map.set_resource(c"DLSSG.MVecs", e.dilated.unwrap_or(&inputs.copies.vectors).as_raw());
     map.set_resource(c"DLSSG.Depth", inputs.copies.depth.as_raw());
     map.set_resource(
         c"DLSSG.HUDLess",
@@ -1632,10 +1635,15 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     map.set_pointer(c"DLSSG.PrevClipToClip", e.earlier_to_clip.as_ptr().cast());
     // The upscaler's jitter is in render pixels; in clip space as the title
     // gives it to its shaders: twice it, with y down, over the size.
-    map.set_f32(c"DLSSG.JitterOffsetX", 2.0 * inputs.jitter[0] / width);
-    map.set_f32(c"DLSSG.JitterOffsetY", -2.0 * inputs.jitter[1] / height);
-    map.set_f32(c"DLSSG.MvecScaleX", scale(inputs.vectors_scale[0]));
-    map.set_f32(c"DLSSG.MvecScaleY", scale(inputs.vectors_scale[1]));
+    let tuned = crate::fgdump::params();
+    map.set_f32(c"DLSSG.JitterOffsetX", inputs.jitter[0] * tuned.map_or(2.0 / width, |t| t[2]));
+    map.set_f32(c"DLSSG.JitterOffsetY", inputs.jitter[1] * tuned.map_or(-2.0 / height, |t| t[3]));
+    // `DLSSG.MvecScale`: the upscaler's scale takes the title's vectors to
+    // pixels. (NGX's header says these normalize the vectors to [-1, 1];
+    // which size that means is being measured: `LARP_FG_DUMP`'s file
+    // `params.txt` gives the factors while it is there.)
+    map.set_f32(c"DLSSG.MvecScaleX", scale(inputs.vectors_scale[0]) * tuned.map_or(1.0, |t| t[0]));
+    map.set_f32(c"DLSSG.MvecScaleY", scale(inputs.vectors_scale[1]) * tuned.map_or(1.0, |t| t[1]));
     map.set_f32(c"DLSSG.CameraPinholeOffsetX", 0.0);
     map.set_f32(c"DLSSG.CameraPinholeOffsetY", 0.0);
     for (names, v) in [
@@ -1653,12 +1661,15 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     map.set_f32(c"DLSSG.CameraFOV", view.fov);
     map.set_f32(c"DLSSG.CameraAspectRatio", view.aspect);
     map.set_u32(c"DLSSG.ColorBuffersHDR", u32::from(e.pictures.made_for.2 == DXGI_FORMAT_R16G16B16A16_FLOAT.0));
-    map.set_u32(c"DLSSG.DepthInverted", u32::from(inputs.depth_inverted));
+    map.set_u32(
+        c"DLSSG.DepthInverted",
+        tuned.filter(|t| t[6] >= 0.0).map_or(u32::from(inputs.depth_inverted), |t| u32::from(t[6] >= 1.0)),
+    );
     map.set_u32(c"DLSSG.CameraMotionIncluded", 1);
     map.set_u32(c"DLSSG.Reset", u32::from(e.reset && index == 1));
     map.set_u32(c"DLSSG.NotRenderingGameFrames", 0);
     map.set_u32(c"DLSSG.OrthoProjection", 0);
-    map.set_u32(c"DLSSG.MvecDilated", 0);
+    map.set_u32(c"DLSSG.MvecDilated", tuned.map_or(0, |t| u32::from(t[5] >= 1.0)));
     map.set_u32(c"DLSSG.MvecJittered", u32::from(inputs.vectors_jittered));
     map.set_u32(c"DLSSG.MenuDetectionEnabled", 0);
     // The title's textures may be larger than the part a frame uses.
@@ -2052,6 +2063,7 @@ pub(crate) fn present(
         return aside(p, failed);
     };
     let reset = p.anew || inputs.reset || p.earlier.is_none();
+    let (p_anew, p_no_earlier) = (p.anew, p.earlier.is_none());
     let earlier = p.earlier.unwrap_or(view);
     // FSR, DittoSR, and MVFG treat `render` as `max_render`, so dynamic-res
     // steps below the created ceiling reuse the existing context without
@@ -2090,6 +2102,8 @@ pub(crate) fn present(
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
+    // The motion vectors dilated, if they are (`crate::fgdilate`).
+    let mut dilated: Option<ID3D12Resource> = None;
     let ran = p.run(host, |list| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
@@ -2148,6 +2162,26 @@ pub(crate) fn present(
                 }
                 match &feature.of {
                     Of::Ngx(ngx) => {
+                        // `LARP_FG_DUMP`'s `params.txt`: the vectors dilated.
+                        if let Some(t) = crate::fgdump::params().filter(|t| t[4] >= 1.0) {
+                            match crate::fgdilate::record(
+                                &host.device,
+                                list,
+                                &inputs.copies.depth,
+                                &inputs.copies.vectors,
+                                inputs.vectors_size,
+                                t[4] as u32,
+                                inputs.depth_inverted,
+                            ) {
+                                Ok(texture) => dilated = Some(texture),
+                                Err(why) => {
+                                    static SAID: AtomicBool = AtomicBool::new(false);
+                                    if !SAID.swap(true, Relaxed) {
+                                        tracing::warn!("frame generation: the motion vectors are not dilated ({why})");
+                                    }
+                                }
+                            }
+                        }
                         let evaluation = Evaluation {
                             feature: ngx,
                             pictures: &pictures,
@@ -2158,6 +2192,7 @@ pub(crate) fn present(
                             reset,
                             count: each,
                             hudless: hudless.as_ref(),
+                            dilated: dilated.as_ref(),
                         };
                         for index in 1..=each {
                             let result = evaluate(list, &evaluation, index);
@@ -2254,6 +2289,78 @@ pub(crate) fn present(
                 for b in &mut post_barriers[..post_len] {
                     b.assume_init_drop();
                 }
+                // `LARP_FG_DUMP`: what the generator was given, and its first frame.
+                if let Some(n) = crate::fgdump::frame() {
+                    let of = |t: &ID3D12Resource| {
+                        let d = t.GetDesc();
+                        format!("{}x{} format {}", d.Width, d.Height, d.Format.0)
+                    };
+                    crate::fgdump::text(
+                        n,
+                        &format!(
+                            "generator {:?} each {each} picture {}x{} format {} reset {reset} (anew {} inputs.reset {} no earlier {}) failure {failure:?}
+                             render {:?} vectors_size {:?} vectors_scale {:?} jitter {:?} planes {:?} fov {} depth_inverted {} vectors_jittered {} vectors_at_output {} camera {}
+                             backbuffer {} | depth {} | vectors {} | hudless {} | generated {}
+                             view near {} far {} fov {} aspect {}
+to_clip {:?}
+from_clip {:?}
+to_world {:?}
+from_world {:?}
+                             earlier to_clip {:?}
+earlier to_world {:?}
+clip_to_earlier {:?}
+earlier_to_clip {:?}
+                             frame_ms {frame_ms} params {:?}
+",
+                            wanted.generator,
+                            size[0],
+                            size[1],
+                            format.0,
+                            p_anew,
+                            inputs.reset,
+                            p_no_earlier,
+                            inputs.render,
+                            inputs.vectors_size,
+                            inputs.vectors_scale,
+                            inputs.jitter,
+                            inputs.planes,
+                            inputs.fov,
+                            inputs.depth_inverted,
+                            inputs.vectors_jittered,
+                            inputs.vectors_at_output,
+                            inputs.camera.is_some(),
+                            of(&pictures.kept),
+                            of(&inputs.copies.depth),
+                            of(&inputs.copies.vectors),
+                            hudless.as_ref().map_or("none".to_owned(), of),
+                            of(&pictures.generated[0]),
+                            view.near,
+                            view.far,
+                            view.fov,
+                            view.aspect,
+                            view.to_clip,
+                            view.from_clip,
+                            view.to_world,
+                            view.from_world,
+                            earlier.to_clip,
+                            earlier.to_world,
+                            view.clip_to_clip_of(&earlier),
+                            earlier.clip_to_clip_of(&view),
+                            crate::fgdump::params(),
+                        ),
+                    );
+                    let device = &host.device;
+                    crate::fgdump::texture(device, list, n, "backbuffer", &pictures.kept, PICTURE_REST);
+                    crate::fgdump::texture(device, list, n, "generated", &pictures.generated[0], PICTURE_REST);
+                    crate::fgdump::texture(device, list, n, "depth", &inputs.copies.depth, INPUT_REST);
+                    crate::fgdump::texture(device, list, n, "vectors", &inputs.copies.vectors, INPUT_REST);
+                    if let Some(hudless) = &hudless {
+                        crate::fgdump::texture(device, list, n, "hudless", hudless, D3D12_RESOURCE_STATE_COPY_DEST);
+                    }
+                    if let Some(dilated) = &dilated {
+                        crate::fgdump::texture(device, list, n, "dilated", dilated, INPUT_REST);
+                    }
+                }
             } else {
                 list.ResourceBarrier(&[transition(
                     &pictures.kept,
@@ -2264,7 +2371,7 @@ pub(crate) fn present(
         }
     });
     // What the list names, until it has run.
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
+    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone(), dilated.clone())));
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {

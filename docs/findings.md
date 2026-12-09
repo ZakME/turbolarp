@@ -68,6 +68,24 @@ use `TextureCubeArray` to match. this turned out not to be the glass bug, but it
 - don't drop the reflection history together with a per-frame camera cut when RR is on: that stops the RT reflection
   rays, glass reflections vanish and the scene goes bright. the default set (`spatial`) keeps the history.
 
+## frame generation: copies of thin edges (open)
+
+- with dlss frame gen, a thin thing that sits still on screen over moving ground (the aerials on a truck you're
+  driving, a car's outline from the side) gets a faint copy of itself on each side in the generated frames. line the
+  edge up with the direction the ground moves and it goes away.
+- `series-x-fgdump.cmd` + a file called `now` in the `fgdump` folder dumps exactly what dlss-g is handed for 4
+  frames. checked from a dump: depth plus the camera matrices reproduce the game's motion vectors to within
+  0.03 px on 50-77 px of motion, and the vectors match the real frame-to-frame motion in pixels. so the inputs are
+  right.
+- `DLSSG.MvecScale` on the ngx path wants the scale to pixels (1.0 here). nvidia's header says "normalize to
+  [-1,1]" but giving it 1/width made everything worse, in any sign, and scored the same as no motion at all. leave
+  it.
+- upstream's #3838 fix is for the streamline path only, the ngx path never had that bug.
+- current theory: the aerial is 1 px wide in the motion vectors and 2-3 px wide in the picture, so its soft edge
+  pixels carry the road's vector. `params.txt` in the dump folder can dilate the vectors before dlss-g reads them
+  (`1 1 0.00078125 -0.0013888889 1 1` at 1440p: original scale and jitter, radius 1, told as dilated). not tested
+  yet.
+
 ## how to hunt one of these
 
 1. run once with `-ShaderSave` so the console shaders (with their names) get saved.

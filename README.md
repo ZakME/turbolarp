@@ -2,7 +2,7 @@
 
 A Windows build of [larp](https://github.com/larpcity/larp), the compatibility layer that runs Xbox Series games on PC from your own copies. This one is tuned for fps and fewer stutters on NVIDIA cards. The tuning so far was done against one of the heaviest open world games out right now, which makes a good worst case to work from.
 
-It started from a friend's perf fork of larp and has a bunch of my own tweaks on top. **No game files, code or assets are in here.** You need your own copy of the game.
+**No game files, code or assets are in here.** You need your own copy of the game.
 
 ## what's different
 

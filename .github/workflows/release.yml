@@ -9,10 +9,15 @@
 # - larp.exe as the README builds it (x86-64-v3). It reports the release's version in the
 #   log's `larp` line (TURBOLARP_VERSION). The package version in Cargo.toml is left alone:
 #   the shader cache keys on it, and a change would translate every shader again.
-# - turbolarp-v<version>-windows.zip: package\ with bin\larp.exe and bin\shader-replace\ in
-#   it, to extract over an upstream larp release folder (README, "setting it up").
+# - turbolarp-v<version>-windows-FULL.zip: the whole folder, ready to run. What larp.exe
+#   needs and this repository does not make (the D3D12 runtime, DLSS, FSR, SDL) is taken
+#   from upstream larp's own full release zip (the latest, or the one typed into the
+#   second box): that zip is the folder, and package\, bin\larp.exe and
+#   bin\shader-replace\ of this build go over it, as the README sets one up by hand.
+# - turbolarp-v<version>-windows-UPDATE.zip: only what this repository makes (package\ with
+#   bin\larp.exe and bin\shader-replace\ in it), to extract into a folder already set up.
 # - turbolarp-v<version>-symbols.zip: larp.pdb, for reading the addresses in a crash log.
-# - the tag v<version> on that commit, and a GitHub release with both files, the commits
+# - the tag v<version> on that commit, and a GitHub release with these files, the commits
 #   since the release before and the files' SHA-256.
 name: release
 run-name: release ${{ inputs.version || '(next version)' }}
@@ -22,6 +27,10 @@ on:
     inputs:
       version:
         description: "Version, like 1.0.1. Empty: the next one (1.0.0 first, then the last number + 1)"
+        required: false
+        type: string
+      upstream:
+        description: "Upstream larp release the D3D12, DLSS, FSR and SDL files are taken from, like v1.2.3. Empty: its latest"
         required: false
         type: string
 
@@ -42,6 +51,8 @@ jobs:
         shell: bash
     env:
       CARGO_TERM_COLOR: always
+      # Where the files this repository does not make come from: its releases' full zip.
+      UPSTREAM_REPO: larpcity/larp
     steps:
       - uses: actions/checkout@v6
         with:
@@ -94,6 +105,67 @@ jobs:
           echo "previous=$previous" >> "$GITHUB_OUTPUT"
           echo "releasing v$version (after ${previous:-no earlier release}) from $(git rev-parse --short=12 HEAD)"
 
+      - name: upstream files
+        id: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASKED: ${{ inputs.upstream }}
+        run: |
+          # Upstream's full release zip is a whole larp folder: the D3D12 runtime, DLSS, FSR
+          # and SDL in it are what larp.exe needs and this repository does not make. Fetched
+          # and checked here, before the long build.
+          dir=target/upstream
+          rm -rf "$dir"
+          mkdir -p "$dir"
+
+          tag=$(printf '%s' "$ASKED" | tr -d '[:space:]')
+          if [ -z "$tag" ]; then
+            tag=$(gh release view --repo "$UPSTREAM_REPO" --json tagName --jq .tagName) || {
+              echo "::error::the latest release of $UPSTREAM_REPO could not be read"
+              exit 1
+            }
+          fi
+          assets=$(gh release view "$tag" --repo "$UPSTREAM_REPO" --json assets --jq '.assets[].name') || {
+            echo "::error::$UPSTREAM_REPO has no release '$tag'"
+            exit 1
+          }
+          # The NVIDIA build's zip if the release has one (this fork is tuned on NVIDIA), else its full zip.
+          asset=$(printf '%s\n' "$assets" | grep -i -- '-nvidia-FULL\.zip$' | head -n 1) || true
+          if [ -z "$asset" ]; then
+            asset=$(printf '%s\n' "$assets" | grep -i -- 'FULL\.zip$' | head -n 1) || true
+          fi
+          if [ -z "$asset" ]; then
+            echo "::error::release $tag of $UPSTREAM_REPO has no FULL zip (its files: $(printf '%s\n' "$assets" | paste -sd' ' -)): type another release into the upstream box"
+            exit 1
+          fi
+          echo "taking $asset of $UPSTREAM_REPO $tag"
+          gh release download "$tag" --repo "$UPSTREAM_REPO" --pattern "$asset" --dir "$dir"
+          7z x -y "-o$dir/zip" "$dir/$asset" > /dev/null
+
+          # The folder in it: the one whose bin\ holds larp.exe.
+          exe=$(find "$dir/zip" -type f -ipath '*/bin/larp.exe' -print -quit)
+          if [ -z "$exe" ]; then
+            echo "::error::$asset has no bin/larp.exe: not a larp folder"
+            find "$dir/zip" -maxdepth 3 | sort
+            exit 1
+          fi
+          mv "$(dirname "$(dirname "$exe")")" "$dir/larp"
+          echo "in it:"
+          (cd "$dir/larp" && find . -maxdepth 2 | sort)
+
+          missing=0
+          for file in bin/D3D12/D3D12Core.dll bin/dlss/nvngx_dlss.dll bin/fsr/amd_fidelityfx_loader_dx12.dll; do
+            if [ ! -f "$dir/larp/$file" ]; then
+              echo "::error::$asset has no $file, which larp.exe looks for"
+              missing=1
+            fi
+          done
+          [ "$missing" = 0 ] || exit 1
+          if [ ! -f "$dir/larp/bin/SDL3.dll" ]; then
+            echo "::warning::$asset has no bin/SDL3.dll: the release goes without it (controllers through SDL will not work)"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
       - name: build
         # The runner's own shell, as a build by hand on Windows.
         shell: pwsh
@@ -109,34 +181,53 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
           PREVIOUS: ${{ steps.version.outputs.previous }}
+          UPSTREAM_TAG: ${{ steps.upstream.outputs.tag }}
         run: |
           dist=target/dist
-          stage=$dist/turbolarp
-          zip=turbolarp-v$VERSION-windows.zip
+          update=$dist/update
+          full=$dist/full/turbolarp
+          fullzip=turbolarp-v$VERSION-windows-FULL.zip
+          updatezip=turbolarp-v$VERSION-windows-UPDATE.zip
           symbols=turbolarp-v$VERSION-symbols.zip
           rm -rf "$dist"
-          mkdir -p "$stage/bin"
+          mkdir -p "$update/bin" "$dist/full"
 
-          # The layout of a larp folder: package\ as it is, the program and the compiled
-          # replacement shaders in bin\.
-          cp -r package/. "$stage/"
-          cp target/release/larp.exe "$stage/bin/"
-          cp -r target/shader-replace "$stage/bin/shader-replace"
-          cp LICENSE README.md "$stage/"
-          find "$stage" -name '*.part' -delete
-          if [ -z "$(find "$stage/bin/shader-replace" -name '*.dxil' -print -quit)" ]; then
+          # What this repository makes, in the layout of a larp folder: package\ as it is,
+          # the program and the compiled replacement shaders in bin\.
+          cp -r package/. "$update/"
+          cp target/release/larp.exe "$update/bin/"
+          cp -r target/shader-replace "$update/bin/shader-replace"
+          cp LICENSE README.md "$update/"
+          find "$update" -name '*.part' -delete
+          if [ -z "$(find "$update/bin/shader-replace" -name '*.dxil' -print -quit)" ]; then
             echo "::error::no compiled replacement shaders in target/shader-replace"
             exit 1
           fi
 
+          # The whole folder: upstream's, without its program and its replacement shaders
+          # (this build's are the full set), with the above over it.
+          cp -r target/upstream/larp "$full"
+          rm -rf "$full/bin/larp.exe" "$full/bin/larp.pdb" "$full/bin/shader-replace"
+          cp -r "$update/." "$full/"
+          for file in bin/larp.exe bin/launch.ps1 bin/D3D12/D3D12Core.dll bin/dlss/nvngx_dlss.dll bin/fsr/amd_fidelityfx_loader_dx12.dll; do
+            if [ ! -f "$full/$file" ]; then
+              echo "::error::the full folder has no $file"
+              exit 1
+            fi
+          done
+          echo "the full folder:"
+          (cd "$full" && find . -maxdepth 2 -not -path './bin/shader-replace/*' | sort)
+
           # What the program says it is. Only a warning: a runner may lack what it needs to start.
-          said=$(timeout 60 "$stage/bin/larp.exe" --version 2> /dev/null | tr -d '\r') || true
+          said=$(timeout 60 "$full/bin/larp.exe" --version 2> /dev/null | tr -d '\r') || true
           echo "larp.exe --version: ${said:-did not run here}"
           if [ "$said" != "larp $VERSION" ]; then
             echo "::warning::larp.exe --version did not answer 'larp $VERSION'"
           fi
 
-          (cd "$stage" && 7z a -tzip -mx=9 "../$zip" ./* > /dev/null)
+          # The full zip holds one folder, turbolarp\; the update zip its files, to go into one.
+          (cd "$dist/full" && 7z a -tzip -mx=7 "../$fullzip" turbolarp > /dev/null)
+          (cd "$update" && 7z a -tzip -mx=9 "../$updatezip" ./* > /dev/null)
           if [ -f target/release/larp.pdb ]; then
             (cd target/release && 7z a -tzip -mx=9 "../dist/$symbols" larp.pdb > /dev/null)
           fi
@@ -145,9 +236,11 @@ jobs:
           {
             echo "turbolarp $VERSION, built from commit $(git rev-parse --short=12 HEAD)."
             echo
-            echo "**Installing:** extract \`$zip\` over an upstream [larp](https://github.com/larpcity/larp) release folder (it has the D3D12 runtime, DLSS and FSR files the exe needs) and let it replace files. Run \`configure.cmd\` once and point it at your game folder, then start \`series-x.cmd\`. No game files are in here."
+            echo "**First install:** download \`$fullzip\` and extract it anywhere: the \`turbolarp\` folder in it is ready to run. Run \`configure.cmd\` once and point it at your game folder, then start \`series-x.cmd\`. No game files are in here."
             echo
-            echo "Updating from an earlier turbolarp release is the same. It replaces \`options.ini\`: put your own values back in after."
+            echo "**Updating:** extract \`$updatezip\` into the folder you already have (an earlier turbolarp release, or an upstream larp one) and let it replace files. It replaces \`options.ini\`: put your own values back in after."
+            echo
+            echo "The D3D12 runtime, DLSS, FSR and SDL files in the full zip are not built here: they are passed on as they are in upstream [larp](https://github.com/$UPSTREAM_REPO) $UPSTREAM_TAG's own release, and stay under their makers' licenses (Microsoft, NVIDIA, AMD, SDL)."
             echo
             if [ -z "$PREVIOUS" ]; then
               echo "First release."
@@ -162,8 +255,9 @@ jobs:
             echo
             echo '| file | sha-256 |'
             echo '|---|---|'
-            echo "| \`$zip\` | \`$(sha "$dist/$zip")\` |"
-            echo "| \`bin\\larp.exe\` | \`$(sha "$stage/bin/larp.exe")\` |"
+            echo "| \`$fullzip\` | \`$(sha "$dist/$fullzip")\` |"
+            echo "| \`$updatezip\` | \`$(sha "$dist/$updatezip")\` |"
+            echo "| \`bin\\larp.exe\` | \`$(sha "$update/bin/larp.exe")\` |"
             if [ -f "$dist/$symbols" ]; then
               echo "| \`$symbols\` (larp.pdb, only for reading crash logs) | \`$(sha "$dist/$symbols")\` |"
             fi

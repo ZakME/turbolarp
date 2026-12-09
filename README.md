@@ -36,7 +36,9 @@ That gives you `target\release\larp.exe` and `target\shader-replace\`.
 
 ## setting it up
 
-The easiest way is to start from an upstream larp release zip (it has the D3D12 runtime, DLSS and FSR files the exe needs), then:
+The [releases](https://github.com/ZakME/turbolarp/releases) have a FULL zip that is the whole folder, ready to run (the D3D12 runtime, DLSS and FSR files in it come from upstream's release). Extract it and go to step 3.
+
+From your own build, the easiest way is to start from an upstream larp release zip (it has the D3D12 runtime, DLSS and FSR files the exe needs), then:
 
 1. drop the built `larp.exe` and the `shader-replace` folder into its `bin\`
 2. copy everything from `package\` over the top (launchers, `options.ini`, `bin\launch.ps1`)

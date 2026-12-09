@@ -59,10 +59,20 @@ static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[global_allocator]
 static HEAP: larp_gpu::Counting<mimalloc::MiMalloc> = larp_gpu::Counting(mimalloc::MiMalloc);
 
+/// The version this build reports (`--version`, the log's `larp` line): the
+/// release it was built as (`TURBOLARP_VERSION` at build time, set by
+/// `.github/workflows/release.yml`), else the package's. The package's own
+/// version does not follow the releases: the shader cache keys on it
+/// (`larp-gpu` `shader_cache.rs`), so a change translates every shader again.
+pub(crate) const VERSION: &str = match option_env!("TURBOLARP_VERSION") {
+    Some(version) if !version.is_empty() => version,
+    _ => env!("CARGO_PKG_VERSION"),
+};
+
 #[derive(Parser)]
 #[command(
     name = "larp",
-    version,
+    version = VERSION,
     about = "Run an Xbox Series title natively on Windows"
 )]
 struct Cli {

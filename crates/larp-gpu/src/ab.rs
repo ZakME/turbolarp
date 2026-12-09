@@ -37,7 +37,12 @@ use std::sync::{Mutex, OnceLock};
 /// right at that moment (a recheck a caller left to the pass holding
 /// `RELEASING` is honoured whatever the flag reads by then, so a flip cannot
 /// lose it).
-const FLIPPABLE: [&str; 2] = ["LARP_FAST_HEAP_TABLES", "LARP_OPT_RELEASE_HELD"];
+/// `LARP_OPT_STATE_DEDUP` only leaves out a set of the value the list has
+/// (the value kept is the same on or off), and `LARP_OPT_SKIP_UNTOUCHED_LISTS`
+/// is read once for each list of a submission (an empty list sent or left
+/// out: both right).
+const FLIPPABLE: [&str; 4] =
+    ["LARP_FAST_HEAP_TABLES", "LARP_OPT_RELEASE_HELD", "LARP_OPT_STATE_DEDUP", "LARP_OPT_SKIP_UNTOUCHED_LISTS"];
 
 struct Asked {
     seconds: f64,

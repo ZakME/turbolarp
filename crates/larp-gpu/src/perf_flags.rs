@@ -23,6 +23,27 @@ pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
     })
 }
 
+#[inline]
+pub(crate) fn opt_skip_untouched_lists() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_SKIP_UNTOUCHED_LISTS",
+        "skip submitting untouched title command lists",
+    )
+}
+
+/// Fixed-function state the title sets again with the value the list
+/// already has (topology, viewports, scissors, blend factor, stencil
+/// reference, depth bounds) is not sent to the host list again. Off, every
+/// set is sent, as before (the value kept is the same either way, so the
+/// flag may flip while the title runs: `crate::ab`).
+#[inline]
+pub(crate) fn opt_state_dedup() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_OPT_STATE_DEDUP", "skip fixed-function state set to the value it has")
+}
+
 /// An optimization not yet measured on this tree: OFF unless `<FLAG>` is `1`
 /// or `on`.
 #[inline]

@@ -429,7 +429,9 @@ impl Shader {
         timed(
             &self.quad,
             || {
-                if self.stage != "pixel" || self.translated()?.replaced {
+                // (local) with the live controls on, a replaced pixel program has a variant too, of
+                // the translator's own code (`live::stock`).
+                if self.stage != "pixel" || (self.translated()?.replaced && !crate::live::on()) {
                     if self.stage == "pixel" {
                         tracing::warn!(
                             hash = %self.hash,

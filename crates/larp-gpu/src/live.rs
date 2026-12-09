@@ -9,6 +9,10 @@
 //! - `inspect.txt`: shader hashes; the next draw or dispatch of each writes the views it has bound
 //!   (root slot, table entry, the title's view words, the host resource's format, size and levels)
 //!   to `inspected.txt`, for its first 8 runs after each change of the file.
+//! - `stock.txt`: shader hashes; a draw with a replaced pixel program among them runs the
+//!   translator's own code for it in place of the replacement's (the program's quad mask variant
+//!   with every pixel kept), so a replacement and the translation are flipped while the game
+//!   runs. `dump` lists such draws as `stock:` lines.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -18,6 +22,8 @@ use std::time::Duration;
 
 static SKIP: RwLock<Vec<String>> = RwLock::new(Vec::new());
 static ANY_SKIP: AtomicBool = AtomicBool::new(false);
+static STOCK: RwLock<Vec<String>> = RwLock::new(Vec::new());
+static ANY_STOCK: AtomicBool = AtomicBool::new(false);
 static DUMPING: AtomicBool = AtomicBool::new(false);
 static DRAWN: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 static INSPECT: RwLock<Vec<String>> = RwLock::new(Vec::new());
@@ -50,6 +56,7 @@ fn hashes_in(text: &str) -> Vec<String> {
 fn poll(dir: &std::path::Path) {
     let mut last: Option<String> = None;
     let mut last_inspect: Option<String> = None;
+    let mut last_stock: Option<String> = None;
     loop {
         std::thread::sleep(Duration::from_millis(300));
         let text = std::fs::read_to_string(dir.join("skip.txt")).unwrap_or_default();
@@ -59,6 +66,14 @@ fn poll(dir: &std::path::Path) {
             ANY_SKIP.store(!list.is_empty(), Relaxed);
             *SKIP.write().unwrap_or_else(|e| e.into_inner()) = list;
             last = Some(text);
+        }
+        let text = std::fs::read_to_string(dir.join("stock.txt")).unwrap_or_default();
+        if last_stock.as_deref() != Some(text.as_str()) {
+            let list = hashes_in(&text);
+            tracing::info!(count = list.len(), hashes = ?list, "live controls: stock list read (local)");
+            ANY_STOCK.store(!list.is_empty(), Relaxed);
+            *STOCK.write().unwrap_or_else(|e| e.into_inner()) = list;
+            last_stock = Some(text);
         }
         let text = std::fs::read_to_string(dir.join("inspect.txt")).unwrap_or_default();
         if last_inspect.as_deref() != Some(text.as_str()) {
@@ -128,6 +143,17 @@ pub(crate) fn inspect_write(hash: &str, text: &str) {
 /// Whether the live list names `hash`.
 pub(crate) fn skipped(hash: &str) -> bool {
     ANY_SKIP.load(Relaxed) && SKIP.read().unwrap_or_else(|e| e.into_inner()).iter().any(|h| h == hash)
+}
+
+/// Whether the live `stock.txt` list names `hash`: its draws run the translator's code (the quad
+/// mask variant, no pixel killed) in place of a replacement's.
+pub(crate) fn stock(hash: &str) -> bool {
+    ANY_STOCK.load(Relaxed) && STOCK.read().unwrap_or_else(|e| e.into_inner()).iter().any(|h| h == hash)
+}
+
+/// Whether the live controls are on (`LARP_LIVE_DIR`).
+pub(crate) fn on() -> bool {
+    DIR.get().is_some() || std::env::var_os("LARP_LIVE_DIR").is_some()
 }
 
 /// A draw or dispatch about to run, while `dump` is listing them: `key` makes its line.

@@ -2766,6 +2766,19 @@ impl State {
         if self.quad_mask.is_some() {
             self.quad_used();
         }
+        // (local) live: `stock.txt` draws these with the translator's own code for the program (its
+        // quad mask variant with every pixel kept), where the pipeline's code is a replacement's.
+        if p.stages.iter().any(|s| crate::live::stock(s.shader.hash.as_str())) {
+            let hashes = || p.stages.iter().map(|s| s.shader.hash.as_str()).collect::<Vec<_>>().join("+");
+            match crate::pipeline::quad_pipeline(self.pipeline as This) {
+                Some(v) if v.rects == p.rects && v.mesh == p.mesh => {
+                    crate::live::note(|| format!("stock:{}", hashes()));
+                    self.quad_bits = 0xf;
+                    return v;
+                }
+                _ => crate::live::note(|| format!("stock-not-ready:{}", hashes())),
+            }
+        }
         let Quad::Pixels(pixels, _partial) = self.quad_class(p) else {
             return p;
         };

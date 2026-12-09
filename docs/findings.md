@@ -79,3 +79,7 @@ use `TextureCubeArray` to match. this turned out not to be the glass bug, but it
    is left. skipping a producer only freezes its last output, so a skip that changes nothing isn't proof.
 6. `live/inspect.txt` makes a shader write every view it has bound to `inspected.txt`.
 7. read it: `cargo run --release -p larp-shader --example isadump -- <hash>.<stage>.cdxil full`.
+8. swap it live: start with `series-x-live.cmd -Replace <folder>` (a full copy of `bin\shader-replace` plus your
+   rebuilt `<hash>.pixel.dxil`), then put the hash in `live/stock.txt` to run larp's own translation of it and empty
+   the file to go back to yours. same launch, same frame, a few hundred ms apart. if both look the same the shader
+   isn't the problem, it's what it's being fed (that's how the sampler bug above got cornered).

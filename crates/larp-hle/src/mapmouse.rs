@@ -7,8 +7,10 @@
 //! release v2026.12.04.01): the map hooks and the map's share of its UI mouse
 //! state.
 //!
-//! While the map is open the mouse is let go (`gameinput::mouse` releases
-//! its capture and takes it back when the map closes) and:
+//! While the map is open the mouse is let go (`gameinput::mouse` stops
+//! reading it as the pad and takes it back when the map closes; the Windows
+//! cursor stays hidden and inside the window, `LARP_MAP_CURSOR=1` shows it
+//! as well) and:
 //! - the map's own cursor follows the Windows cursor;
 //! - a left click (no drag) presses A: a waypoint where the cursor is, or
 //!   the blip under it;
@@ -101,6 +103,7 @@ fn var_is(name: &str, value: &str) -> bool {
 
 static ON: LazyLock<bool> =
     LazyLock::new(|| crate::modules::gameinput::mouse::mnk_enabled() && !var_is("LARP_MAP_MOUSE", "0"));
+static SHOW_WINDOWS_CURSOR: LazyLock<bool> = LazyLock::new(|| var_is("LARP_MAP_CURSOR", "1"));
 static WHEEL_INVERT: LazyLock<bool> = LazyLock::new(|| var_is("LARP_MAP_WHEEL_INVERT", "1"));
 static DRAG_INVERT: LazyLock<bool> = LazyLock::new(|| var_is("LARP_MAP_DRAG_INVERT", "1"));
 static DRAG_SENS: LazyLock<f32> = LazyLock::new(|| {
@@ -567,6 +570,12 @@ pub fn is_map_active() -> bool {
     let recent = last != 0 && now_us().saturating_sub(last) <= MAP_UPDATE_STALE_US;
     // SAFETY: `BASE` is set only for the matching build.
     unsafe { is_map_active_at(base, handler, map_cam, recent) }
+}
+
+/// `LARP_MAP_CURSOR=1`: the Windows cursor is shown on the open map, over the
+/// map's own (off: a captured mouse's cursor stays hidden there).
+pub(crate) fn shows_windows_cursor() -> bool {
+    *SHOW_WINDOWS_CURSOR
 }
 
 fn forget_map() {

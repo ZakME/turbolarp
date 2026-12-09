@@ -8,7 +8,9 @@
 //! - Auto cursor capture on window click (when in `mnk` mode or no controller used),
 //!   auto release on focus loss, `F10` menu open, or `Alt+Tab`
 //! - On the world map the mouse is let go and drives the map (`crate::mapmouse`:
-//!   click = waypoint, drag = pan, wheel = zoom); it is taken back when the map closes
+//!   click = waypoint, drag = pan, wheel = zoom); it is taken back when the map closes.
+//!   The Windows cursor stays hidden there (the map draws its own;
+//!   `LARP_MAP_CURSOR=1` shows it)
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -59,6 +61,10 @@ static RAW_DY: AtomicI32 = AtomicI32::new(0);
 static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
 static MOUSE_BUTTONS: AtomicU32 = AtomicU32::new(0);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
+/// The Windows cursor is hidden and kept inside the window: while the mouse
+/// is captured, and on the world map opened from a captured mouse (the map
+/// draws its own cursor where the mouse is).
+static CURSOR_HELD: AtomicBool = AtomicBool::new(false);
 static REGISTERED: AtomicBool = AtomicBool::new(false);
 static STORE_INIT: AtomicBool = AtomicBool::new(false);
 static MNK_LIVE_ENABLED: AtomicBool = AtomicBool::new(true);
@@ -1595,15 +1601,22 @@ pub fn register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) {
 
 #[cfg(windows)]
 pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) {
+    hold_cursor(hwnd, capture);
+    set_look(capture);
+}
+
+/// Hides the Windows cursor and keeps it inside the window's client area, or
+/// gives it back.
+#[cfg(windows)]
+fn hold_cursor(hwnd: windows_sys::Win32::Foundation::HWND, hold: bool) {
     use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
     use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, GetClientRect, ShowCursor};
-    let prev = CAPTURED.swap(capture, Ordering::Relaxed);
-    if prev == capture {
+    if CURSOR_HELD.swap(hold, Ordering::Relaxed) == hold {
         return;
     }
     unsafe {
-        if capture {
+        if hold {
             let mut rc = RECT::default();
             if GetClientRect(hwnd, &mut rc) != 0 {
                 let mut tl = windows_sys::Win32::Foundation::POINT { x: rc.left, y: rc.top };
@@ -1614,15 +1627,27 @@ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) {
                 ClipCursor(&clip);
             }
             while ShowCursor(0) >= 0 {}
-            tracing::debug!("mouse: captured for camera look");
         } else {
             ClipCursor(std::ptr::null());
             while ShowCursor(1) < 0 {}
-            MOUSE_BUTTONS.store(0, Ordering::Relaxed);
-            RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
-            discard_motion();
-            tracing::debug!("mouse: released");
         }
+    }
+}
+
+/// Whether the mouse is read as the pad (camera look, buttons, wheel). The
+/// Windows cursor is `hold_cursor`'s.
+#[cfg(windows)]
+fn set_look(capture: bool) {
+    if CAPTURED.swap(capture, Ordering::Relaxed) == capture {
+        return;
+    }
+    if capture {
+        tracing::debug!("mouse: captured for camera look");
+    } else {
+        MOUSE_BUTTONS.store(0, Ordering::Relaxed);
+        RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
+        discard_motion();
+        tracing::debug!("mouse: released");
     }
 }
 
@@ -1639,7 +1664,7 @@ pub fn handle_window_message(
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
     if !mnk_enabled() {
-        if CAPTURED.load(Ordering::Relaxed) {
+        if CAPTURED.load(Ordering::Relaxed) || CURSOR_HELD.load(Ordering::Relaxed) {
             set_capture(hwnd, false);
         }
         return false;
@@ -1666,7 +1691,14 @@ pub fn handle_window_message(
     };
     if on_map {
         if CAPTURED.load(Ordering::Relaxed) {
-            set_capture(hwnd, false);
+            // The map draws its own cursor where the mouse is: the Windows
+            // cursor stays hidden and inside the window (shown, it also stayed
+            // on screen after the map closed, until the mouse moved).
+            if crate::mapmouse::shows_windows_cursor() {
+                set_capture(hwnd, false);
+            } else {
+                set_look(false);
+            }
             MAP_RELEASED.store(true, Ordering::Relaxed);
         }
         if matches!(

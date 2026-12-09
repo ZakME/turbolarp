@@ -1,0 +1,186 @@
+# Builds a release, only when started by hand: Actions tab -> "release" -> "Run workflow".
+# Nothing here runs on a push, a pull request or a schedule.
+#
+# The version is the one typed into the box (like 1.0.1). Left empty it is the next one:
+# 1.0.0 the first time, then the newest v* tag with its last number plus one. A version
+# whose tag already exists stops the run at its start.
+#
+# From the commit of the branch picked in the box it makes:
+# - larp.exe as the README builds it (x86-64-v3). It reports the release's version in the
+#   log's `larp` line (TURBOLARP_VERSION). The package version in Cargo.toml is left alone:
+#   the shader cache keys on it, and a change would translate every shader again.
+# - turbolarp-v<version>-windows.zip: package\ with bin\larp.exe and bin\shader-replace\ in
+#   it, to extract over an upstream larp release folder (README, "setting it up").
+# - turbolarp-v<version>-symbols.zip: larp.pdb, for reading the addresses in a crash log.
+# - the tag v<version> on that commit, and a GitHub release with both files, the commits
+#   since the release before and the files' SHA-256.
+name: release
+run-name: release ${{ inputs.version || '(next version)' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version, like 1.0.1. Empty: the next one (1.0.0 first, then the last number + 1)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+# One release at a time: two runs would work out the same next version.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          # All of it: the commits since the last release go into the notes.
+          fetch-depth: 0
+
+      - name: version
+        id: version
+        env:
+          ASKED: ${{ inputs.version }}
+        run: |
+          # What the later steps need, checked before the long build.
+          for tool in 7z gh cargo rustup sha256sum; do
+            command -v "$tool" > /dev/null || { echo "::error::$tool is not on this runner"; exit 1; }
+          done
+          if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+            echo "::warning::the checkout has changes: larp.exe will report its commit as -dirty"
+          fi
+
+          # The highest of the version tags (v1.2.3) on its input, without the v.
+          newest() {
+            grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sed 's/^v//' | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1
+          }
+
+          tags=$(git ls-remote --tags --refs origin 'v*' | sed 's|.*refs/tags/||')
+          version=$(printf '%s' "$ASKED" | tr -d '[:space:]')
+          version=${version#[vV]}
+          if [ -z "$version" ]; then
+            last=$(printf '%s\n' "$tags" | newest) || true
+            if [ -z "$last" ]; then
+              version=1.0.0
+            else
+              IFS=. read -r major minor patch <<< "$last"
+              version="$major.$minor.$((10#$patch + 1))"
+            fi
+          fi
+          if ! [[ $version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::'$version' is not a version: three numbers, like 1.0.1"
+            exit 1
+          fi
+          if printf '%s\n' "$tags" | grep -Fxq "v$version"; then
+            echo "::error::v$version is already released: type a newer version, or leave the box empty"
+            exit 1
+          fi
+
+          # The release this one follows: the highest version tag in this commit's history.
+          previous=$(git tag --merged HEAD | newest) || true
+          previous=${previous:+v$previous}
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "previous=$previous" >> "$GITHUB_OUTPUT"
+          echo "releasing v$version (after ${previous:-no earlier release}) from $(git rev-parse --short=12 HEAD)"
+
+      - name: build
+        # The runner's own shell, as a build by hand on Windows.
+        shell: pwsh
+        env:
+          RUSTFLAGS: -C target-cpu=x86-64-v3
+          TURBOLARP_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          # The toolchain rust-toolchain.toml pins.
+          rustup show active-toolchain || rustup toolchain install
+          cargo build --release --locked -p larp
+
+      - name: package
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          PREVIOUS: ${{ steps.version.outputs.previous }}
+        run: |
+          dist=target/dist
+          stage=$dist/turbolarp
+          zip=turbolarp-v$VERSION-windows.zip
+          symbols=turbolarp-v$VERSION-symbols.zip
+          rm -rf "$dist"
+          mkdir -p "$stage/bin"
+
+          # The layout of a larp folder: package\ as it is, the program and the compiled
+          # replacement shaders in bin\.
+          cp -r package/. "$stage/"
+          cp target/release/larp.exe "$stage/bin/"
+          cp -r target/shader-replace "$stage/bin/shader-replace"
+          cp LICENSE README.md "$stage/"
+          find "$stage" -name '*.part' -delete
+          if [ -z "$(find "$stage/bin/shader-replace" -name '*.dxil' -print -quit)" ]; then
+            echo "::error::no compiled replacement shaders in target/shader-replace"
+            exit 1
+          fi
+
+          # What the program says it is. Only a warning: a runner may lack what it needs to start.
+          said=$(timeout 60 "$stage/bin/larp.exe" --version 2> /dev/null | tr -d '\r') || true
+          echo "larp.exe --version: ${said:-did not run here}"
+          if [ "$said" != "larp $VERSION" ]; then
+            echo "::warning::larp.exe --version did not answer 'larp $VERSION'"
+          fi
+
+          (cd "$stage" && 7z a -tzip -mx=9 "../$zip" ./* > /dev/null)
+          if [ -f target/release/larp.pdb ]; then
+            (cd target/release && 7z a -tzip -mx=9 "../dist/$symbols" larp.pdb > /dev/null)
+          fi
+
+          sha() { sha256sum "$1" | cut -d' ' -f1; }
+          {
+            echo "turbolarp $VERSION, built from commit $(git rev-parse --short=12 HEAD)."
+            echo
+            echo "**Installing:** extract \`$zip\` over an upstream [larp](https://github.com/larpcity/larp) release folder (it has the D3D12 runtime, DLSS and FSR files the exe needs) and let it replace files. Run \`configure.cmd\` once and point it at your game folder, then start \`series-x.cmd\`. No game files are in here."
+            echo
+            echo "Updating from an earlier turbolarp release is the same. It replaces \`options.ini\`: put your own values back in after."
+            echo
+            if [ -z "$PREVIOUS" ]; then
+              echo "First release."
+            else
+              echo "## changes since $PREVIOUS"
+              echo
+              changes=$(git log --no-merges --format='- %s (%h)' "$PREVIOUS..HEAD")
+              echo "${changes:-No changes to the code.}"
+            fi
+            echo
+            echo "## sha-256"
+            echo
+            echo '| file | sha-256 |'
+            echo '|---|---|'
+            echo "| \`$zip\` | \`$(sha "$dist/$zip")\` |"
+            echo "| \`bin\\larp.exe\` | \`$(sha "$stage/bin/larp.exe")\` |"
+            if [ -f "$dist/$symbols" ]; then
+              echo "| \`$symbols\` (larp.pdb, only for reading crash logs) | \`$(sha "$dist/$symbols")\` |"
+            fi
+          } > "$dist/notes.md"
+          cat "$dist/notes.md"
+
+      - name: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          url=$(gh release create "v$VERSION" target/dist/*.zip \
+            --target "$GITHUB_SHA" --title "turbolarp v$VERSION" --notes-file target/dist/notes.md)
+          echo "$url"
+          {
+            echo "### released [v$VERSION]($url)"
+            echo
+            cat target/dist/notes.md
+          } >> "$GITHUB_STEP_SUMMARY"

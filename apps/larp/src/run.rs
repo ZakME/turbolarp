@@ -25,7 +25,7 @@ pub fn run(
     let prepared = larp_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
     let build = larp_game::identify(&hash);
-    println!("larp           turbolarp {} ({})", env!("CARGO_PKG_VERSION"), env!("TURBOLARP_COMMIT"));
+    println!("larp           turbolarp {} ({})", crate::VERSION, env!("TURBOLARP_COMMIT"));
     match build {
         Some(build) => println!("build          {} ({hash})", build.label),
         None => println!("build          unknown ({hash})"),

@@ -1,7 +1,8 @@
 //! NVIDIA Reflex 2 Frame Warp: at the title's present its picture is
-//! turned to where the mouse aims by then, so the look shows a frame or
-//! more sooner than the title draws it. Off until asked for ([`ask`]:
-//! `LARP_FRAME_WARP=1`, or the layer's menu).
+//! turned to where the mouse or the stick aims by then, so the look shows a
+//! frame or more sooner than the title draws it. Off until asked for
+//! ([`ask`]: `LARP_FRAME_WARP=1`, or `2` for the pictures frame generation
+//! shows as well, or the layer's menu).
 //!
 //! The warp is NVIDIA's own: NGX feature 15 ("Latewarp"), the model
 //! `nvngx_latewarp.dll`, made and evaluated through the core the upscaler
@@ -29,7 +30,10 @@
 //!   dispatch ([`tick_begin`], [`frame_built`], [`frame_posted`], as
 //!   `crate::reflex` follows it), and the look as it stood at each tick is
 //!   kept ([`aim::Ticks`]). The turn is then the look handed since the
-//!   frame's tick and the mouse's motion not handed yet.
+//!   frame's tick and what is not handed yet: the mouse's motion that
+//!   waits, or, of a stick, which the title reads itself, the turn it goes
+//!   on making at the rate of the last look ([`aim::coasted`];
+//!   `LARP_FRAME_WARP_STICK=0`: none).
 //!
 //! Nothing here is taken on faith: frame by frame the camera's turn is
 //! weighed against the look handed ([`aim::Trust`]), which finds how many
@@ -52,8 +56,16 @@
 //! the gate (`LARP_FRAME_WARP_LATCH=0`: no gate; the aim is the one of the
 //! present call). A gate not opened in time is opened as it is.
 //!
-//! Frames are warped only while nothing generates frames (`crate::dlssfg`,
-//! `crate::slfg`), and not where a frame is read back at once.
+//! A frame is not warped where it is read back at once, and at level 1
+//! not while frames are generated. At level 2 the pictures `crate::dlssfg`
+//! shows are warped as each is shown, on its lists ([`Lent`]): the
+//! frame's own from its camera, a generated one from the camera its share
+//! of the way between the two frames' cameras ([`aim::between`]), both to
+//! the look of that moment (no gate there: the aim is the one of the show).
+//! Where the interface is drawn into the title's picture, the generator is
+//! then given the frame without it, and it is put back over every picture.
+//! NVIDIA does not offer the warp with frame generation; Streamline's
+//! (`crate::slfg`) makes its pictures out of our sight, and none is warped.
 
 mod aim;
 
@@ -100,20 +112,34 @@ const GATE_MOST_MS: u32 = 250;
 /// The lists of ours that may wait for the card at once.
 const SLOTS: usize = 4;
 
-static ASKED: AtomicBool = AtomicBool::new(false);
+/// What is asked for: 0 nothing, 1 the warp of the title's frames, 2 that
+/// of the pictures frame generation shows as well.
+static ASKED: AtomicU32 = AtomicU32::new(0);
 /// Whether the warp can be made ([`prepare`]): the folder its model is in,
 /// or why not.
 static THERE: OnceLock<Result<String, String>> = OnceLock::new();
 static GAVE_UP: OnceLock<String> = OnceLock::new();
 
-/// Asks for the warp, or for none, from any thread at any time.
-pub fn ask(on: bool) {
-    ASKED.store(on, Relaxed);
+/// Asks for the warp of the title's frames (`level` 1), of those and the
+/// pictures frame generation shows (2), or for none (0), from any thread at
+/// any time.
+pub fn ask(level: u32) {
+    ASKED.store(level.min(2), Relaxed);
+}
+
+fn asked() -> bool {
+    ASKED.load(Relaxed) != 0
 }
 
 /// Whether frames are to be warped: asked for, there, and not given up.
 pub fn on() -> bool {
-    ASKED.load(Relaxed) && matches!(THERE.get(), Some(Ok(_))) && GAVE_UP.get().is_none()
+    asked() && matches!(THERE.get(), Some(Ok(_))) && GAVE_UP.get().is_none()
+}
+
+/// Whether the pictures frame generation shows are warped too
+/// (`crate::dlssfg`, which then does the warping: [`Lent`]).
+pub(crate) fn with_generated() -> bool {
+    ASKED.load(Relaxed) >= 2 && on()
 }
 
 fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -132,6 +158,13 @@ fn flag(name: &str, default: bool) -> bool {
 fn latch_wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| flag("LARP_FRAME_WARP_LATCH", true))
+}
+
+/// `LARP_FRAME_WARP_STICK=0`: a stick's turn is not carried on past the
+/// title's last look.
+fn stick_wanted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| flag("LARP_FRAME_WARP_STICK", true))
 }
 
 /// `LARP_FRAME_WARP_ORBIT=0`: the aimed camera turns about its eye.
@@ -169,7 +202,11 @@ pub fn prepare() -> String {
     match THERE.get_or_init(available) {
         Ok(place) => format!(
             "Frame Warp: {MODEL} in {place}; {}",
-            if ASKED.load(Relaxed) { "on" } else { "off until asked for (LARP_FRAME_WARP=1, or the menu)" }
+            match ASKED.load(Relaxed) {
+                0 => "off until asked for (LARP_FRAME_WARP=1, or the menu)",
+                1 => "on",
+                _ => "on, for generated frames too",
+            }
         ),
         Err(why) => format!("Frame Warp not there: {why}"),
     }
@@ -196,7 +233,7 @@ static STAND: AtomicU32 = AtomicU32::new(Stand::Nothing as u32);
 /// For the settings menu: how the warp stands; empty while it is not asked
 /// for.
 pub fn status() -> String {
-    if !ASKED.load(Relaxed) {
+    if !asked() {
         return String::new();
     }
     let text = larp_core::i18n::text;
@@ -252,18 +289,30 @@ struct Looks {
     rate: [f64; 2],
     live: bool,
     last: Option<Instant>,
+    /// What the last call handed, and the seconds it came after the call
+    /// before it: the rate a stick turns at ([`aim::coasted`]).
+    step: [f64; 2],
+    took: f64,
     /// Calls since the last line of the log.
     calls: u64,
 }
 
-static LOOKS: Mutex<Looks> =
-    Mutex::new(Looks { handed: [0.0; 2], consumed: [0; 2], rate: [0.0; 2], live: false, last: None, calls: 0 });
+static LOOKS: Mutex<Looks> = Mutex::new(Looks {
+    handed: [0.0; 2],
+    consumed: [0; 2],
+    rate: [0.0; 2],
+    live: false,
+    last: None,
+    step: [0.0; 2],
+    took: 0.0,
+    calls: 0,
+});
 /// The mouse's counts, summed since the start.
 static ARRIVED: [AtomicI64; 2] = [const { AtomicI64::new(0) }; 2];
 
 /// Whether the look hook is listened to: the warp is asked for.
 pub fn listening() -> bool {
-    ASKED.load(Relaxed)
+    asked()
 }
 
 /// The mouse moved by these counts (raw input, while it is captured).
@@ -282,30 +331,39 @@ pub fn mouse_dropped() {
 /// The title's look function returned: what it was handed.
 pub fn looked(look: &Look) {
     let arrived = [ARRIVED[0].load(Relaxed), ARRIVED[1].load(Relaxed)];
+    let now = Instant::now();
     let mut looks = held(&LOOKS);
+    looks.took = looks.last.map_or(0.0, |last| now.duration_since(last).as_secs_f64());
     for axis in 0..2 {
         let handed = f64::from(look.handed[axis]);
         // (A call's worth; anything else is no look.)
-        if handed.is_finite() && handed.abs() < 1.0 {
-            looks.handed[axis] += handed;
-        }
+        let handed = if handed.is_finite() && handed.abs() < 1.0 { handed } else { 0.0 };
+        looks.handed[axis] += handed;
+        looks.step[axis] = handed;
         looks.consumed[axis] = arrived[axis] - if look.live { i64::from(look.waiting[axis]) } else { 0 };
         if look.live {
             looks.rate[axis] = f64::from(look.rate[axis]);
         }
     }
     looks.live = look.live;
-    looks.last = Some(Instant::now());
+    looks.last = Some(now);
     looks.calls += 1;
 }
 
-/// The look as it stands now.
+/// The look as it stands now: what the title was handed, and what it has
+/// not been handed yet. Of a mouse that is the motion that waits for the
+/// next look; of a stick, which the title reads itself, the turn it goes
+/// on making at the rate of the last look.
 fn look_now() -> aim::Now {
     let looks = held(&LOOKS);
-    let live = looks.live && looks.last.is_some_and(|last| last.elapsed() < LIVE);
-    let waiting = [0, 1].map(|axis| {
-        if live { (ARRIVED[axis].load(Relaxed) - looks.consumed[axis]) as f64 * looks.rate[axis] } else { 0.0 }
-    });
+    let since = looks.last.map(|last| last.elapsed()).filter(|since| *since < LIVE);
+    let waiting = match since {
+        Some(_) if looks.live => {
+            [0, 1].map(|axis| (ARRIVED[axis].load(Relaxed) - looks.consumed[axis]) as f64 * looks.rate[axis])
+        }
+        Some(since) if stick_wanted() => aim::coasted(looks.step, looks.took, since.as_secs_f64()),
+        _ => [0.0; 2],
+    };
     aim::Now { handed: looks.handed, waiting }
 }
 
@@ -332,7 +390,7 @@ fn now_us() -> u64 {
 
 /// The title's update thread is about to run a game tick.
 pub(crate) fn tick_begin() {
-    if ASKED.load(Relaxed) {
+    if asked() {
         TICK.store(TICK_LAST.fetch_add(1, Relaxed) + 1, Relaxed);
     }
 }
@@ -365,7 +423,7 @@ pub(crate) fn frame_posted(token: u64) {
         0
     } else if built != 0 {
         built
-    } else if ASKED.load(Relaxed) && now_us().saturating_sub(FLIPPED_AT.load(Relaxed)) < 250_000 {
+    } else if asked() && now_us().saturating_sub(FLIPPED_AT.load(Relaxed)) < 250_000 {
         OF_THE_LAST_TICK.fetch_add(1, Relaxed);
         FLIPPED.load(Relaxed)
     } else {
@@ -443,6 +501,146 @@ struct Before {
     to_world: aim::M4,
 }
 
+/// What is found out frame by frame, whoever shows the frames (the title's
+/// present here, or frame generation): whether the look turns the camera,
+/// and what the camera swings about.
+struct Aiming {
+    before: Option<Before>,
+    trust: aim::Trust,
+    /// By lag, since the last line of the log: the sums of the heading the
+    /// camera turned by times the heading looked, and of the heading
+    /// looked squared (their quotient is how much of the look the camera
+    /// turns by).
+    turned_by_looked: [[f64; 2]; aim::LAGS],
+    arm: aim::Arm,
+}
+
+static AIMING: Mutex<Option<Aiming>> = Mutex::new(None);
+
+/// Runs `with` on what is found out so far.
+fn aiming<R>(with: impl FnOnce(&mut Aiming) -> R) -> R {
+    with(held(&AIMING).get_or_insert_with(|| Aiming {
+        before: None,
+        trust: aim::Trust::default(),
+        turned_by_looked: [[0.0; 2]; aim::LAGS],
+        arm: aim::Arm::new(),
+    }))
+}
+
+/// The next frame is not weighed against the one before: frames between
+/// them were not seen.
+fn forget_before() {
+    aiming(|a| {
+        a.before = None;
+        a.arm.broken();
+    });
+}
+
+impl Aiming {
+    /// The frame of `tick` was drawn with the camera `to_world`: weighed
+    /// against the frame before, for whether the look turns the camera and
+    /// what the camera swings about.
+    fn weigh(&mut self, tick: u64, to_world: &aim::M4) {
+        if let Some(before) = &self.before {
+            if tick > before.tick && tick - before.tick < 8 {
+                let (was, is) = (aim::bearing(&before.to_world), aim::bearing(to_world));
+                // Near straight up or down a heading says nothing.
+                let level = was[1].abs() < 1.3 && is[1].abs() < 1.3;
+                let turned = [if level { aim::wrap(is[0] - was[0]) } else { 0.0 }, is[1] - was[1]];
+                let ticks = held(&TICKS);
+                let handed: [Option<[f64; 2]>; aim::LAGS] = std::array::from_fn(|lag| {
+                    let lag = lag as u64;
+                    let (a, b) = (ticks.at(tick.checked_sub(lag)?)?, ticks.at(before.tick.checked_sub(lag)?)?);
+                    Some([if level { a[0] - b[0] } else { 0.0 }, a[1] - b[1]])
+                });
+                drop(ticks);
+                for (sums, handed) in self.turned_by_looked.iter_mut().zip(&handed) {
+                    if let Some(looked) = handed {
+                        sums[0] += turned[0] * looked[0];
+                        sums[1] += looked[0] * looked[0];
+                    }
+                }
+                self.trust.weigh(turned, &handed);
+                if tick == before.tick + 1 {
+                    self.arm.step(&before.to_world, to_world);
+                } else {
+                    self.arm.broken();
+                }
+            } else if tick != before.tick {
+                // Ticks from another time: nothing of before holds.
+                self.trust.clear();
+                self.arm.broken();
+            }
+        }
+        self.before = Some(Before { tick, to_world: *to_world });
+    }
+}
+
+/// A frame's aim: the camera it was drawn with and what its pictures are
+/// turned by, whenever each is shown.
+#[derive(Clone, Copy)]
+pub(crate) struct Aimed {
+    drawn: aim::Drawn,
+    latch: aim::Latch,
+    arm: aim::V3,
+}
+
+/// The frame a tick built (`tick`; 0: none known) with the camera `view` is
+/// presented: weighed against the one before, and its aim, or why it has
+/// none.
+fn aimed(tick: u64, view: &crate::dlssfg::View) -> Result<Aimed, Stand> {
+    if tick == 0 {
+        // A frame of no tick (a menu, a record shown again): nothing says
+        // what look its camera has in it.
+        forget_before();
+        return Err(Stand::NoTick);
+    }
+    let drawn = aim::Drawn {
+        to_world: view.to_world,
+        from_world: view.from_world,
+        to_clip: view.to_clip,
+        from_clip: view.from_clip,
+    };
+    let (signs, lag, arm) = aiming(|a| {
+        a.weigh(tick, &drawn.to_world);
+        (a.trust.signs(), a.trust.lag() as u64, a.arm.arm())
+    });
+    if held(&LOOKS).last.is_none() {
+        return Err(Stand::NoLook);
+    }
+    if signs == [0.0, 0.0] {
+        return Err(Stand::NotTrusted);
+    }
+    let Some(base) = tick.checked_sub(lag).and_then(|tick| held(&TICKS).at(tick)) else {
+        return Err(Stand::NoTick);
+    };
+    Ok(Aimed {
+        drawn,
+        latch: aim::Latch { base, signs, pitch: aim::bearing(&drawn.to_world)[1] },
+        arm: if orbit_wanted() { arm } else { [0.0; 3] },
+    })
+}
+
+/// The cameras a picture is warped with now. `share` 1: a frame's own
+/// picture, turned from the frame's camera to where the look is. Less: a
+/// picture generated that share of the way from the frame `before` to
+/// `frame`, turned from the camera between the two. None: the picture is
+/// shown as it is (the look is too far from it, or there is no frame
+/// before).
+fn cameras_now(before: Option<&Aimed>, frame: &Aimed, share: f64) -> Option<aim::Cameras> {
+    let (drawn, latch) = if share >= 1.0 {
+        (frame.drawn, frame.latch)
+    } else {
+        let before = before?;
+        let drawn = aim::between(&before.drawn, &frame.drawn, share);
+        let base = [0, 1].map(|axis| before.latch.base[axis] + (frame.latch.base[axis] - before.latch.base[axis]) * share);
+        (drawn, aim::Latch { base, signs: frame.latch.signs, pitch: aim::bearing(&drawn.to_world)[1] })
+    };
+    let turn = aim::turn(&latch, &look_now())?;
+    TURN_MOST.fetch_max((turn[0].hypot(turn[1]) * 1e6) as u64, Relaxed);
+    Some(aim::cameras(&drawn, &aim::turned(&drawn.to_world, turn, frame.arm)))
+}
+
 /// Everything the warp has, under one lock, used by the thread that
 /// presents.
 struct Warp {
@@ -461,14 +659,6 @@ struct Warp {
     /// then until every submission of then has run (the present's copy
     /// reads the warped picture behind our list).
     retiring: Vec<(u64, Box<dyn std::any::Any>)>,
-    before: Option<Before>,
-    trust: aim::Trust,
-    /// By lag, since the last line of the log: the sums of the heading the
-    /// camera turned by times the heading looked, and of the heading
-    /// looked squared (their quotient is how much of the look the camera
-    /// turns by).
-    turned_by_looked: [[f64; 2]; aim::LAGS],
-    arm: aim::Arm,
     failures: u32,
     frame: u32,
     latcher: Option<mpsc::Sender<Gate>>,
@@ -485,6 +675,8 @@ static WARPED: AtomicU64 = AtomicU64::new(0);
 static NOT: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 static FAILED: AtomicU64 = AtomicU64::new(0);
 static WITH_INTERFACE: AtomicU64 = AtomicU64::new(0);
+/// Pictures frame generation made that were warped as they were shown.
+static WARPED_GENERATED: AtomicU64 = AtomicU64::new(0);
 /// Gates opened with a new aim, opened late as they were, and the longest
 /// turn (microradians) a warp was aimed by.
 static LATCHED: AtomicU64 = AtomicU64::new(0);
@@ -523,10 +715,6 @@ impl Warp {
             feature: None,
             refused: None,
             retiring: Vec::new(),
-            before: None,
-            trust: aim::Trust::default(),
-            turned_by_looked: [[0.0; 2]; aim::LAGS],
-            arm: aim::Arm::new(),
             failures: 0,
             frame: 0,
             latcher,
@@ -657,44 +845,6 @@ impl Warp {
         while unsafe { self.fence.GetCompletedValue() } < self.sent && Instant::now() < until {
             std::thread::sleep(Duration::from_micros(200));
         }
-    }
-
-    /// The frame of `tick` was drawn with the camera `to_world`: weighed
-    /// against the frame before, for whether the look turns the camera and
-    /// what the camera swings about.
-    fn weigh(&mut self, tick: u64, to_world: &aim::M4) {
-        if let Some(before) = &self.before {
-            if tick > before.tick && tick - before.tick < 8 {
-                let (was, is) = (aim::bearing(&before.to_world), aim::bearing(to_world));
-                // Near straight up or down a heading says nothing.
-                let level = was[1].abs() < 1.3 && is[1].abs() < 1.3;
-                let turned = [if level { aim::wrap(is[0] - was[0]) } else { 0.0 }, is[1] - was[1]];
-                let ticks = held(&TICKS);
-                let handed: [Option<[f64; 2]>; aim::LAGS] = std::array::from_fn(|lag| {
-                    let lag = lag as u64;
-                    let (a, b) = (ticks.at(tick.checked_sub(lag)?)?, ticks.at(before.tick.checked_sub(lag)?)?);
-                    Some([if level { a[0] - b[0] } else { 0.0 }, a[1] - b[1]])
-                });
-                drop(ticks);
-                for (sums, handed) in self.turned_by_looked.iter_mut().zip(&handed) {
-                    if let Some(looked) = handed {
-                        sums[0] += turned[0] * looked[0];
-                        sums[1] += looked[0] * looked[0];
-                    }
-                }
-                self.trust.weigh(turned, &handed);
-                if tick == before.tick + 1 {
-                    self.arm.step(&before.to_world, to_world);
-                } else {
-                    self.arm.broken();
-                }
-            } else if tick != before.tick {
-                // Ticks from another time: nothing of before holds.
-                self.trust.clear();
-                self.arm.broken();
-            }
-        }
-        self.before = Some(Before { tick, to_world: *to_world });
     }
 }
 
@@ -884,19 +1034,31 @@ fn written(format: DXGI_FORMAT) -> bool {
 /// shows it; else it is read back at once): the frames before are not what
 /// the next is weighed against.
 pub(crate) fn passed(generating: bool) {
-    let mut slot = held(&WARP);
     if generating {
-        if ASKED.load(Relaxed) {
+        // Where the generator's pictures are warped it says how they stand,
+        // and weighs the frames itself ([`generated_frame`]). Streamline's
+        // are made out of our sight.
+        let too = with_generated() && !crate::slfg::live();
+        if asked() && !too {
             let _ = not(Stand::Generating);
         }
-        // Nothing of ours is kept while frames are generated.
-        if let Some(warp) = slot.take() {
+        // Nothing of the card's is kept here while frames are generated.
+        if let Some(warp) = held(&WARP).take() {
             drop(warp);
-            tracing::info!("Frame Warp: stands aside while frames are generated");
+            tracing::info!(
+                "Frame Warp: {}",
+                if too {
+                    "the pictures frame generation shows are warped as they are shown"
+                } else {
+                    "stands aside while frames are generated"
+                }
+            );
         }
-    } else if let Some(warp) = slot.as_mut() {
-        warp.before = None;
-        warp.arm.broken();
+        if !too {
+            forget_before();
+        }
+    } else {
+        forget_before();
     }
 }
 
@@ -944,49 +1106,25 @@ pub(crate) fn present(
     }
     let warp = slot.as_mut()?;
     warp.retire_finished();
-    report(warp);
+    report();
     let Some(inputs) = inputs else {
-        warp.before = None;
+        forget_before();
         return not(Stand::NoInputs);
     };
     let Some(view) = inputs.view() else {
-        warp.before = None;
+        forget_before();
         return not(Stand::NoCamera);
     };
-    if inputs.tick == 0 {
-        // A frame of no tick (a menu, a record shown again): nothing says
-        // what look its camera has in it.
-        warp.before = None;
-        warp.arm.broken();
-        return not(Stand::NoTick);
-    }
-    let drawn = aim::Drawn {
-        to_world: view.to_world,
-        from_world: view.from_world,
-        to_clip: view.to_clip,
-        from_clip: view.from_clip,
-    };
-    warp.weigh(inputs.tick, &drawn.to_world);
-    if held(&LOOKS).last.is_none() {
-        return not(Stand::NoLook);
-    }
-    let signs = warp.trust.signs();
-    if signs == [0.0, 0.0] {
-        return not(Stand::NotTrusted);
-    }
-    let Some(base) = inputs.tick.checked_sub(warp.trust.lag() as u64).and_then(|tick| held(&TICKS).at(tick)) else {
-        return not(Stand::NoTick);
+    let Aimed { drawn, latch, arm } = match aimed(inputs.tick, &view) {
+        Ok(aimed) => aimed,
+        Err(why) => return not(why),
     };
     if !written(format) || warp.refused == Some(size) {
         return not(Stand::Format);
     }
-    let latch = aim::Latch { base, signs, pitch: aim::bearing(&drawn.to_world)[1] };
-    let arm = if orbit_wanted() { warp.arm.arm() } else { [0.0; 3] };
-    let Some(turn) = aim::turn(&latch, &look_now()) else {
+    let Some(cameras) = cameras_now(None, &Aimed { drawn, latch, arm }, 1.0) else {
         return not(Stand::Far);
     };
-    TURN_MOST.fetch_max((turn[0].hypot(turn[1]) * 1e6) as u64, Relaxed);
-    let cameras = aim::cameras(&drawn, &aim::turned(&drawn.to_world, turn, arm));
     let pictures = warp.pictures_for(size, format)?;
     let Some(index) = warp.slot(host) else {
         return not(Stand::Nothing);
@@ -1152,8 +1290,251 @@ pub(crate) fn present(
     }
 }
 
+/// The title presents a frame that frames are generated to, while their
+/// pictures are warped too ([`with_generated`]): the frame a tick built
+/// (`tick`) with the camera `view`. Weighed as every frame is; its aim, for
+/// the cameras of its pictures as each is shown ([`cameras_of_picture`]),
+/// or none: its pictures are shown as they are.
+pub(crate) fn generated_frame(tick: u64, view: &crate::dlssfg::View) -> Option<Aimed> {
+    report();
+    match aimed(tick, view) {
+        Ok(aimed) => Some(aimed),
+        Err(why) => {
+            let _ = not(why);
+            None
+        }
+    }
+}
+
+/// The cameras one of a frame's pictures is warped with, at the moment it
+/// is shown: `share` 1 for the frame's own picture, less for one generated
+/// that share of the way from the frame `before` to `frame`. None: it is
+/// shown as it is.
+pub(crate) fn cameras_of_picture(before: Option<&Aimed>, frame: &Aimed, share: f64) -> Option<aim::Cameras> {
+    let cameras = cameras_now(before, frame, share);
+    if cameras.is_none() {
+        let _ = not(Stand::Far);
+    }
+    cameras
+}
+
+/// Our textures for the pictures another shows: the frame without its
+/// interface, kept from the title's present to the show of its pictures,
+/// and the warped picture. Both rest as frame generation's pictures do: a
+/// copy's source that a pixel shader may read.
+pub(crate) struct LentTextures {
+    pub(crate) bare: ID3D12Resource,
+    pub(crate) warped: ID3D12Resource,
+    made_for: (u32, u32, i32),
+}
+
+/// A picture to warp as it is shown.
+pub(crate) struct Picture<'a> {
+    /// The picture, at rest as [`LentTextures`] are.
+    pub(crate) source: &'a ID3D12Resource,
+    /// The depth of the frame it was generated to, as a shader outside the
+    /// pixel stage reads it, and the part of it the frame uses.
+    pub(crate) depth: &'a ID3D12Resource,
+    pub(crate) depth_size: [u32; 2],
+    pub(crate) depth_inverted: bool,
+    /// The frame with its interface and the same without (at rest as the
+    /// picture is; the second may be the picture itself): the interface is
+    /// put back over the warped picture, unmoved. None: the picture has no
+    /// interface in it.
+    pub(crate) interface: Option<(&'a ID3D12Resource, &'a ID3D12Resource)>,
+}
+
+/// The warp of pictures another shows on lists of its own (frame
+/// generation's): NGX's feature and our textures. Whoever holds it keeps
+/// it, and what [`Lent::textures`] hands back, until the lists that named
+/// them have run.
+#[derive(Default)]
+pub(crate) struct Lent {
+    feature: Option<Feature>,
+    textures: Option<Arc<LentTextures>>,
+    /// The size a feature could not be made for: not asked again.
+    refused: Option<[u32; 2]>,
+    frame: u32,
+    failures: u32,
+}
+
+impl Lent {
+    /// Whether it holds nothing of the card's.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.feature.is_none() && self.textures.is_none()
+    }
+
+    /// Our textures for pictures of `size` and `format`, made where the
+    /// ones held are for others; with them what they replace, for the
+    /// caller to keep until its lists have run. None: such pictures are not
+    /// warped.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn textures(
+        &mut self,
+        size: [u32; 2],
+        format: DXGI_FORMAT,
+    ) -> Option<(Arc<LentTextures>, Option<Box<dyn std::any::Any + Send>>)> {
+        if !written(format) {
+            let _ = not(Stand::Format);
+            return None;
+        }
+        let key = (size[0], size[1], format.0);
+        if let Some(held) = self.textures.as_ref().filter(|t| t.made_for == key) {
+            return Some((held.clone(), None));
+        }
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(size[0]),
+            Height: size[1],
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let bare = crate::dlssfg::texture(&D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_NONE, ..desc }, WARPED_REST)?;
+        let warped = crate::dlssfg::texture(&desc, WARPED_REST)?;
+        let made = Arc::new(LentTextures { bare, warped, made_for: key });
+        // The feature is for pictures of the size before.
+        let replaced = (self.textures.replace(made.clone()), self.feature.take());
+        Some((made, Some(Box::new(replaced))))
+    }
+
+    /// Records on `list` the warp of `picture` with `cameras` into
+    /// `textures.warped` (`generated`: a picture the generator made, for
+    /// the count). True: the warped picture is there, at rest, with its
+    /// interface put back where one was given. False: the caller shows the
+    /// picture as it is.
+    ///
+    /// # Safety
+    /// `list` is open; the textures and the picture's are live, in the
+    /// states named, and stay so until the list has run.
+    pub(crate) unsafe fn record(
+        &mut self,
+        list: &ID3D12GraphicsCommandList,
+        textures: &LentTextures,
+        picture: &Picture,
+        cameras: &aim::Cameras,
+        generated: bool,
+    ) -> bool {
+        let size = [textures.made_for.0, textures.made_for.1];
+        let format = DXGI_FORMAT(textures.made_for.2);
+        if !on() || self.refused == Some(size) {
+            return false;
+        }
+        if self.feature.is_none() {
+            self.feature = make_feature(list, size);
+        }
+        let Some(feature) = &self.feature else {
+            // A refusal does not change by asking again.
+            self.refused = Some(size);
+            give_up(format!("NVIDIA's feature could not be made for {}x{} (the log says with what result)", size[0], size[1]));
+            return false;
+        };
+        self.frame = self.frame.wrapping_add(1);
+        // What is read besides the picture, each once.
+        let read: Vec<&ID3D12Resource> = std::iter::once(picture.source)
+            .chain(picture.interface.into_iter().flat_map(|(with, bare)| [with, bare]).filter(|t| *t != picture.source))
+            .collect();
+        let (mut to, mut back): (Vec<_>, Vec<_>) = read
+            .iter()
+            .map(|t| (transition(t, WARPED_REST, COLOUR_REST), transition(t, COLOUR_REST, WARPED_REST)))
+            .unzip();
+        to.push(transition(&textures.warped, WARPED_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+        back.push(transition(&textures.warped, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, WARPED_REST));
+        // SAFETY: the caller's promise; every texture is left as it was
+        // found.
+        let result = unsafe {
+            list.ResourceBarrier(&to);
+            let result = evaluate(
+                list,
+                &Evaluation {
+                    feature,
+                    colour: picture.source,
+                    depth: picture.depth,
+                    output: &textures.warped,
+                    depth_size: picture.depth_size,
+                    depth_inverted: picture.depth_inverted,
+                    cameras,
+                    buffer: None,
+                    frame: self.frame,
+                },
+            );
+            if succeeded(result)
+                && let Some((with, bare)) = picture.interface
+            {
+                match crate::mvfg::interface(list, with, bare, std::slice::from_ref(&textures.warped), size, format) {
+                    Ok(()) => {
+                        WITH_INTERFACE.fetch_add(1, Relaxed);
+                    }
+                    Err(why) => {
+                        static SAID: AtomicBool = AtomicBool::new(false);
+                        if !SAID.swap(true, Relaxed) {
+                            tracing::warn!("Frame Warp: the interface is not put back ({why}; said once)");
+                        }
+                    }
+                }
+            }
+            list.ResourceBarrier(&back);
+            result
+        };
+        if !succeeded(result) {
+            FAILED.fetch_add(1, Relaxed);
+            self.failures += 1;
+            let why = format!("an evaluation returned {}", result_text(result));
+            if self.failures >= FAILURES_TO_GIVE_UP {
+                give_up(format!("{} warps in a row failed, the last one so: {why}", self.failures));
+            } else {
+                tracing::warn!("Frame Warp: {why}; the picture is shown as it is");
+            }
+            return false;
+        }
+        self.failures = 0;
+        if generated { &WARPED_GENERATED } else { &WARPED }.fetch_add(1, Relaxed);
+        STAND.store(Stand::Warped as u32, Relaxed);
+        true
+    }
+}
+
+/// Records on `list` the interface put back into `target`, a picture
+/// generated from frames without it that is shown unwarped: where the frame
+/// `with` its interface and the same `bare` differ, `with`'s.
+///
+/// # Safety
+/// `list` is open; the three are live textures of `size` and `format` at
+/// rest as [`LentTextures`] are, `target` one a compute shader may write.
+pub(crate) unsafe fn interface_into(
+    list: &ID3D12GraphicsCommandList,
+    with: &ID3D12Resource,
+    bare: &ID3D12Resource,
+    target: &ID3D12Resource,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+) {
+    // SAFETY: the caller's promise; each is left as it was found.
+    unsafe {
+        list.ResourceBarrier(&[
+            transition(with, WARPED_REST, COLOUR_REST),
+            transition(bare, WARPED_REST, COLOUR_REST),
+            transition(target, WARPED_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+        ]);
+        if let Err(why) = crate::mvfg::interface(list, with, bare, std::slice::from_ref(target), size, format) {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::warn!("Frame Warp: the interface is not put back into a generated picture ({why}; said once)");
+            }
+        }
+        list.ResourceBarrier(&[
+            transition(with, COLOUR_REST, WARPED_REST),
+            transition(bare, COLOUR_REST, WARPED_REST),
+            transition(target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, WARPED_REST),
+        ]);
+    }
+}
+
 /// Every ten seconds while the warp is on: how it stands.
-fn report(warp: &mut Warp) {
+fn report() {
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
     {
         let mut last = held(&LAST);
@@ -1167,9 +1548,11 @@ fn report(warp: &mut Warp) {
     }
     let take = |counter: &AtomicU64| counter.swap(0, Relaxed);
     let not_of = |why: Stand| take(&NOT[why as usize]);
-    let arm = warp.arm.arm();
-    let gains = std::mem::take(&mut warp.turned_by_looked).map(|[by, squared]| {
-        if squared > 1e-9 { format!("{:.2}", by / squared) } else { "-".to_owned() }
+    let (arm, gains, lag, scores, fits) = aiming(|a| {
+        let gains = std::mem::take(&mut a.turned_by_looked)
+            .map(|[by, squared]| if squared > 1e-9 { format!("{:.2}", by / squared) } else { "-".to_owned() });
+        let fits = (std::mem::take(&mut a.arm.taken), std::mem::take(&mut a.arm.let_go));
+        (a.arm.arm(), gains, a.trust.lag(), a.trust.scores(), fits)
     });
     let (looks, live) = {
         let mut looks = held(&LOOKS);
@@ -1177,6 +1560,7 @@ fn report(warp: &mut Warp) {
     };
     tracing::info!(
         warped = take(&WARPED),
+        generated_warped = take(&WARPED_GENERATED),
         with_interface_put_back = take(&WITH_INTERFACE),
         failed = take(&FAILED),
         not_trusted = not_of(Stand::NotTrusted),
@@ -1191,15 +1575,15 @@ fn report(warp: &mut Warp) {
         gates_aimed_again = take(&LATCHED),
         gates_opened_late = take(&FORCED),
         longest_turn_mrad = take(&TURN_MOST) as f64 / 1000.0,
-        lag_ticks = warp.trust.lag(),
-        trust_by_lag_heading_pitch = ?warp.trust.scores(),
+        lag_ticks = lag,
+        trust_by_lag_heading_pitch = ?scores,
         trust_on = aim::TRUST_ON,
         trust_most = aim::TRUST_MOST,
         camera_turn_per_look_by_lag = ?gains,
         frames_of_the_last_tick = take(&OF_THE_LAST_TICK),
         arm_right_up_back = format_args!("{:.2} {:.2} {:.2}", arm[0], arm[1], arm[2]),
-        arm_fits_taken = std::mem::take(&mut warp.arm.taken),
-        arm_fits_let_go = std::mem::take(&mut warp.arm.let_go),
+        arm_fits_taken = fits.0,
+        arm_fits_let_go = fits.1,
         look_calls = looks,
         mouse_live = live,
         last_tick = TICK_LAST.load(Relaxed),

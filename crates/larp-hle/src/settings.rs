@@ -350,9 +350,15 @@ fn env(s: &Setting) -> Option<(String, f64)> {
                 .filter(|v| crate::fov::RANGE.contains(v))
             })
         }
-        Target::NvapiCvv | Target::FrameWarp => match text.trim().to_ascii_lowercase().as_str() {
+        Target::NvapiCvv => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
+            _ => None,
+        },
+        Target::FrameWarp => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" => Some(0.0),
+            "1" | "on" | "true" | "yes" => Some(1.0),
+            "2" | "fg" | "generated" | "on with frame generation" => Some(2.0),
             _ => None,
         },
         Target::Language => {
@@ -398,7 +404,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
-        Target::FrameWarp => larp_gpu::framewarp::ask(value.is_some_and(|v| v >= 0.5)),
+        Target::FrameWarp => larp_gpu::framewarp::ask(value.map_or(0, |v| v.round().clamp(0.0, 2.0) as u32)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::Fov => crate::fov::set(value),
         Target::Language => {

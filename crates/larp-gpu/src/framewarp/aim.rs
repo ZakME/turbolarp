@@ -148,6 +148,39 @@ pub(crate) fn cameras(drawn: &Drawn, target: &M4) -> Cameras {
     }
 }
 
+/// The camera `share` of the way from the camera `a` to the camera `b` (0:
+/// `a`, 1: `b`): turned about one axis by that share of the angle between
+/// them, its eye that share of the way; `b`'s projection. The camera of a
+/// picture generated between the two cameras' frames.
+pub(crate) fn between(a: &Drawn, b: &Drawn, share: f64) -> Drawn {
+    let from = [row(&a.to_world, 0), row(&a.to_world, 1), row(&a.to_world, 2)];
+    let to = [row(&b.to_world, 0), row(&b.to_world, 1), row(&b.to_world, 2)];
+    // The turn that takes `a`'s axes to `b`'s, as it stands to the left of
+    // a vector of the world.
+    let r = |i: usize, j: usize| (0..3).map(|k| to[k][i] * from[k][j]).sum::<f64>();
+    // Twice its axis times its angle's sine, and the angle's cosine.
+    let twice = [r(2, 1) - r(1, 2), r(0, 2) - r(2, 0), r(1, 0) - r(0, 1)];
+    let sin = dot(twice, twice).sqrt() / 2.0;
+    let cos = ((r(0, 0) + r(1, 1) + r(2, 2) - 1.0) / 2.0).clamp(-1.0, 1.0);
+    let axes = if sin > 1e-9 {
+        let axis = twice.map(|v| v / (2.0 * sin));
+        from.map(|v| about(v, axis, sin.atan2(cos) * share))
+    } else if share < 0.5 {
+        from
+    } else {
+        to
+    };
+    let (start, end) = (row(&a.to_world, 3), row(&b.to_world, 3));
+    let eye = [0, 1, 2].map(|c| start[c] + (end[c] - start[c]) * share);
+    let to_world = [
+        [axes[0][0], axes[0][1], axes[0][2], 0.0],
+        [axes[1][0], axes[1][1], axes[1][2], 0.0],
+        [axes[2][0], axes[2][1], axes[2][2], 0.0],
+        [eye[0], eye[1], eye[2], 1.0],
+    ];
+    Drawn { to_world, from_world: from_world(&to_world), to_clip: b.to_clip, from_clip: b.from_clip }
+}
+
 /// The ticks whose look is remembered.
 pub(crate) const TICKS: usize = 64;
 
@@ -284,6 +317,23 @@ pub(crate) fn turn(latch: &Latch, now: &Now) -> Option<[f64; 2]> {
         turn[1].max((-PITCH_MOST - latch.pitch).min(0.0))
     };
     (turn[0].is_finite() && turn[1].is_finite() && turn[0].hypot(turn[1]) < FAR).then_some(turn)
+}
+
+/// The longest a stick's turn is carried on for (seconds), and the times
+/// between two looks (seconds) that say how fast it turns.
+const COAST_MOST: f64 = 0.05;
+const COAST_STEPS: std::ops::RangeInclusive<f64> = 0.002..=0.1;
+
+/// The turn a stick held as it was at the title's last look has made in
+/// the `since` seconds since: that look handed `step` (radians, heading and
+/// pitch) `took` seconds after the look before it, and a stick, unlike a
+/// mouse, goes on turning at that rate. Nothing where the two looks do not
+/// say a rate; carried on for [`COAST_MOST`] at most.
+pub(crate) fn coasted(step: [f64; 2], took: f64, since: f64) -> [f64; 2] {
+    if !COAST_STEPS.contains(&took) || since.is_nan() || since < 0.0 {
+        return [0.0; 2];
+    }
+    step.map(|v| if v.is_finite() { v / took * since.min(COAST_MOST) } else { 0.0 })
 }
 
 /// The frames an arm is fitted to, and the fewest it is fitted to.
@@ -455,6 +505,42 @@ mod tests {
 
     fn close(a: &M4, b: &M4, within: f64) -> bool {
         a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() <= within)
+    }
+
+    fn drawn(to_world: M4) -> Drawn {
+        let (to_clip, from_clip) = projection(true);
+        Drawn { to_world, from_world: from_world(&to_world), to_clip, from_clip }
+    }
+
+    #[test]
+    fn the_camera_between_two_is_turned_and_moved_by_the_share() {
+        let a = drawn(camera([1.0, 2.0, 3.0], 0.4, 0.1));
+        let b = drawn(turned(&camera([3.0, 2.0, 4.0], 0.4, 0.1), [0.2, 0.0], [0.0; 3]));
+        let half = between(&a, &b, 0.5);
+        let wanted = turned(&camera([2.0, 2.0, 3.5], 0.4, 0.1), [0.1, 0.0], [0.0; 3]);
+        assert!(close(&half.to_world, &wanted, 1e-9), "{:?}", half.to_world);
+        assert!(close(&mul(&half.to_world, &half.from_world), &IDENTITY, 1e-9));
+        assert!(close(&between(&a, &b, 0.0).to_world, &a.to_world, 1e-9));
+        assert!(close(&between(&a, &b, 1.0).to_world, &b.to_world, 1e-9));
+    }
+
+    #[test]
+    fn the_camera_between_two_that_look_the_same_way_only_moves() {
+        let a = drawn(camera([0.0, 0.0, 0.0], -1.0, 0.3));
+        let b = drawn(camera([4.0, 0.0, 0.0], -1.0, 0.3));
+        let third = between(&a, &b, 0.25);
+        assert!(close(&third.to_world, &camera([1.0, 0.0, 0.0], -1.0, 0.3), 1e-9));
+    }
+
+    #[test]
+    fn a_stick_coasts_at_the_rate_of_its_last_look_and_not_for_long() {
+        // 0.02 radians handed in a tick of 20 ms: one radian a second.
+        let after = |since| coasted([0.02, -0.01], 0.02, since);
+        assert!((after(0.01)[0] - 0.01).abs() < 1e-12 && (after(0.01)[1] + 0.005).abs() < 1e-12);
+        assert!((after(0.5)[0] - 0.05).abs() < 1e-12, "carried on for 50 ms at most");
+        assert_eq!(coasted([0.02, 0.0], 0.0, 0.01), [0.0; 2], "no time between the looks says no rate");
+        assert_eq!(coasted([0.02, 0.0], 0.5, 0.01), [0.0; 2], "nor does a look after a long pause");
+        assert_eq!(coasted([f64::NAN, 0.0], 0.02, 0.01), [0.0; 2]);
     }
 
     fn projection(depth_inverted: bool) -> (M4, M4) {

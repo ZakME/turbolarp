@@ -1171,6 +1171,26 @@ impl Drop for NgxFeature {
     }
 }
 
+/// What the pictures of the title's last frame are warped with as they are
+/// shown (`crate::framewarp`, where it is asked for with frame generation).
+#[derive(Clone)]
+struct Warped {
+    textures: Arc<crate::framewarp::LentTextures>,
+    /// The frame's aim, and that of the frame before for the pictures
+    /// generated between the two; none: the pictures are shown unwarped.
+    aimed: Option<crate::framewarp::Aimed>,
+    before: Option<crate::framewarp::Aimed>,
+    /// The frame's depth.
+    copies: Arc<InputCopies>,
+    render: [u32; 2],
+    depth_inverted: bool,
+    /// The pictures were generated from the frame without its interface
+    /// (`textures.bare`), which is put back over each as it is shown.
+    bare: bool,
+    /// The pictures generated to the frame.
+    each: u32,
+}
+
 /// One of our pictures to show.
 #[derive(Clone, Copy, PartialEq)]
 enum Shown {
@@ -1249,6 +1269,12 @@ struct Presenting {
     /// ready long before its time, would otherwise follow it by that much
     /// less than a step (short and long steps in turn).
     anchor: Option<(u64, Instant)>,
+    /// Frame Warp of the pictures as they are shown: its feature and
+    /// textures, what the last frame's pictures are warped with, and the
+    /// last frame's aim for the pictures generated up to the next.
+    warp: crate::framewarp::Lent,
+    warped: Option<Warped>,
+    aimed: Option<crate::framewarp::Aimed>,
 }
 
 // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
@@ -1286,6 +1312,9 @@ impl Presenting {
             step: Duration::from_micros(33_333),
             failures: 0,
             anchor: None,
+            warp: crate::framewarp::Lent::default(),
+            warped: None,
+            aimed: None,
         })
     }
 
@@ -1371,9 +1400,59 @@ impl Presenting {
         let whole = [pictures.made_for.0, pictures.made_for.1] == size
             && !crate::planes::exposure_active()
             && crate::planes::aspect_viewport(size).is_none();
+        // Frame Warp, where it is asked for with frame generation: the
+        // picture is turned to where the look is now, a generated one from
+        // the camera its share of the way between the two frames' cameras.
+        let warp = self.warped.clone();
+        let cameras = warp.as_ref().and_then(|w| {
+            let share = match shown {
+                Shown::Kept => 1.0,
+                Shown::Generated(i) => (i + 1) as f64 / f64::from(w.each + 1),
+            };
+            crate::framewarp::cameras_of_picture(w.before.as_ref(), w.aimed.as_ref()?, share)
+        });
+        let mut lent = std::mem::take(&mut self.warp);
+        let picture_size = [pictures.made_for.0, pictures.made_for.1];
+        let picture_format = DXGI_FORMAT(pictures.made_for.2);
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
         let ran = self.run(host, |list| {
+            // What is put into the swap chain's buffer: the picture, or the
+            // picture warped.
+            let mut source = source;
+            if let Some(w) = &warp {
+                let (with, bare) = (&pictures.kept, &w.textures.bare);
+                let generated = shown != Shown::Kept;
+                // SAFETY: an open list of ours; our pictures and textures
+                // and the frame's depth copy in their states of rest, kept
+                // until the list has run (below).
+                let warped = cameras.as_ref().is_some_and(|cameras| unsafe {
+                    lent.record(
+                        list,
+                        &w.textures,
+                        &crate::framewarp::Picture {
+                            // The frame's own picture without its interface
+                            // is the one kept at its present.
+                            source: if w.bare && !generated { bare } else { source },
+                            depth: &w.copies.depth,
+                            depth_size: w.render,
+                            depth_inverted: w.depth_inverted,
+                            interface: w.bare.then_some((with, bare)),
+                        },
+                        cameras,
+                        generated,
+                    )
+                });
+                if warped {
+                    source = &w.textures.warped;
+                } else if w.bare && generated {
+                    // Generated from the frame without its interface and
+                    // shown unwarped: the interface is put back into it.
+                    // SAFETY: as above; a generated picture may be written
+                    // by a compute shader.
+                    unsafe { crate::framewarp::interface_into(list, with, bare, source, picture_size, picture_format) };
+                }
+            }
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
                 if *state != next {
@@ -1409,6 +1488,11 @@ impl Presenting {
         if let Some(panel) = panel {
             // Until that list has run (or at once, if it did not).
             self.retire(Box::new(panel));
+        }
+        self.warp = lent;
+        if let Some(w) = warp {
+            // What the warp named, until that list has run.
+            self.retire(Box::new((w.textures, w.copies)));
         }
         if ran {
             self.present();
@@ -1621,6 +1705,10 @@ struct Evaluation<'a> {
     earlier_to_clip: [[f32; 4]; 4],
     reset: bool,
     count: u32,
+    /// The frame, read as `DLSSG.Backbuffer`: the title's picture, or the
+    /// same without its interface where the pictures are warped
+    /// (`crate::framewarp`).
+    backbuffer: &'a ID3D12Resource,
     /// The colour without the interface (`crate::hudless`), read as
     /// `DLSSG.HUDLess`; none: the input stays empty.
     hudless: Option<&'a ID3D12Resource>,
@@ -1642,7 +1730,7 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     let (width, height) = (inputs.render[0].max(1) as f32, inputs.render[1].max(1) as f32);
     let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
     let _held = crate::dlss::lock();
-    map.set_resource(c"DLSSG.Backbuffer", e.pictures.kept.as_raw());
+    map.set_resource(c"DLSSG.Backbuffer", e.backbuffer.as_raw());
     map.set_resource(c"DLSSG.MVecs", e.dilated.unwrap_or(&inputs.copies.vectors).as_raw());
     map.set_resource(c"DLSSG.Depth", inputs.copies.depth.as_raw());
     map.set_resource(
@@ -2040,6 +2128,7 @@ pub(crate) fn present(
         counter.fetch_add(1, Relaxed);
         p.anew = true;
         p.earlier = None;
+        p.aimed = None;
         false
     };
     if plain {
@@ -2075,6 +2164,18 @@ pub(crate) fn present(
                 "frame generation: the first frame with inputs"
             );
         }
+    }
+    // Frame Warp of the pictures shown (`crate::framewarp`, where it is
+    // asked for with frame generation): every frame with a camera is
+    // weighed there, and aimed where its look is trusted.
+    let warp_too = crate::framewarp::with_generated();
+    let aimed = if warp_too { crate::framewarp::generated_frame(inputs.tick, &view) } else { None };
+    if !warp_too && !p.warp.is_empty() {
+        // Its feature and textures, once the lists that named them have run.
+        let held = std::mem::take(&mut p.warp);
+        p.retire(Box::new(held));
+        p.warped = None;
+        p.aimed = None;
     }
     let failed = &FAILED[generator.index()];
     let picture = (size[0], size[1], format.0);
@@ -2140,6 +2241,28 @@ pub(crate) fn present(
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
+    // The warp's textures for pictures of this size.
+    let lent = if warp_too { p.warp.textures(size, format) } else { None };
+    let textures = lent.map(|(textures, replaced)| {
+        if let Some(replaced) = replaced {
+            p.retire(replaced);
+        }
+        textures
+    });
+    // Where the interface is drawn into the title's picture, pictures that
+    // are warped are generated from the frame without it, kept in a texture
+    // of the warp's until they are shown: a warp moves all of a picture,
+    // and the interface is put back over each, unmoved, at its show. (The
+    // other generators are given the frame with its interface.)
+    let bared = textures.as_ref().filter(|_| generator == Generator::Dlss && crate::mvfg::interface_ready()).and_then(|t| {
+        // SAFETY: a live resource.
+        let d = unsafe { hudless.as_ref()?.GetDesc() };
+        ((d.Width, d.Height, d.Format) == (u64::from(size[0]), size[1], format)).then(|| t.bare.clone())
+    });
+    // What the generator reads as the frame without its interface.
+    let fed = if bared.is_some() { None } else { hudless.clone() };
+    // A picture with the interface in it is not warped.
+    let warpable = bared.is_some() || hudless.is_none();
     // The motion vectors dilated, if they are (`crate::fgdilate`).
     let mut dilated: Option<ID3D12Resource> = None;
     let ran = p.run(host, |list| {
@@ -2167,6 +2290,18 @@ pub(crate) fn present(
                 list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)]);
             }
             crate::barriers::record_textures(list, &unread);
+            // The frame without its interface, into the warp's texture.
+            if let (Some(bared), Some(hudless)) = (&bared, &hudless) {
+                list.ResourceBarrier(&[
+                    transition(hudless, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    transition(bared, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+                ]);
+                list.CopyResource(bared, hudless);
+                list.ResourceBarrier(&[
+                    transition(hudless, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+                    transition(bared, D3D12_RESOURCE_STATE_COPY_DEST, PICTURE_REST),
+                ]);
+            }
             if let Some(feature) = &feature {
                 use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
                 // Batch `kept`, generated outputs, and optional `hudless`
@@ -2184,11 +2319,21 @@ pub(crate) fn present(
                     pre_len += 1;
                 }
                 // The colour without the interface, read by the evaluation
-                // (ours, a copy's destination at rest).
-                if let Some(hudless) = &hudless {
+                // (ours, a copy's destination at rest); or, for pictures
+                // that are warped, the warp's copy of it, read as the
+                // frame (never both).
+                if let Some(hudless) = &fed {
                     pre_barriers[pre_len].write(transition(
                         hudless,
                         D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    ));
+                    pre_len += 1;
+                }
+                if let Some(bared) = &bared {
+                    pre_barriers[pre_len].write(transition(
+                        bared,
+                        PICTURE_REST,
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                     ));
                     pre_len += 1;
@@ -2229,7 +2374,8 @@ pub(crate) fn present(
                             earlier_to_clip: single(&earlier.clip_to_clip_of(&view)),
                             reset,
                             count: each,
-                            hudless: hudless.as_ref(),
+                            backbuffer: bared.as_ref().unwrap_or(&pictures.kept),
+                            hudless: fed.as_ref(),
                             dilated: dilated.as_ref(),
                         };
                         for index in 1..=each {
@@ -2307,11 +2453,19 @@ pub(crate) fn present(
                     post_barriers[post_len].write(transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST));
                     post_len += 1;
                 }
-                if let Some(hudless) = &hudless {
+                if let Some(hudless) = &fed {
                     post_barriers[post_len].write(transition(
                         hudless,
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                         D3D12_RESOURCE_STATE_COPY_DEST,
+                    ));
+                    post_len += 1;
+                }
+                if let Some(bared) = &bared {
+                    post_barriers[post_len].write(transition(
+                        bared,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        PICTURE_REST,
                     ));
                     post_len += 1;
                 }
@@ -2409,7 +2563,14 @@ earlier_to_clip {:?}
         }
     });
     // What the list names, until it has run.
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone(), dilated.clone())));
+    p.retire(Box::new((
+        pictures.clone(),
+        inputs.copies.clone(),
+        feature.clone(),
+        hudless.clone(),
+        dilated.clone(),
+        textures.clone(),
+    )));
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {
@@ -2456,12 +2617,31 @@ earlier_to_clip {:?}
         // The title's picture is in ours: shown from there, once.
         p.anew = true;
         p.earlier = None;
+        p.warped = None;
+        p.aimed = None;
         p.show(host, Shown::Kept);
         return true;
     }
     p.failures = 0;
     p.anew = false;
     p.earlier = Some(view);
+    // What this frame's pictures are warped with as they are shown. The
+    // generated ones stand between this frame's camera and the one's
+    // before: where that has no aim (or the generator started anew, and
+    // its pictures are not between the two), none of them is warped, so
+    // that the frame's pictures do not jump from one to the next.
+    let before = if reset { None } else { p.aimed };
+    p.aimed = aimed;
+    p.warped = textures.map(|textures| Warped {
+        textures,
+        aimed: aimed.filter(|_| warpable && before.is_some()),
+        before,
+        copies: inputs.copies.clone(),
+        render: inputs.render,
+        depth_inverted: inputs.depth_inverted,
+        bare: bared.is_some(),
+        each,
+    });
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     // The first generated frame now; the others and the title's own at

@@ -364,6 +364,11 @@ pub fn set_camera_source(source: fn() -> Option<Camera>) {
     let _ = CAMERA_SOURCE.set(source);
 }
 
+/// Whether the title's camera can be read ([`set_camera_source`]).
+pub(crate) fn camera_hooked() -> bool {
+    CAMERA_SOURCE.get().is_some()
+}
+
 /// Asks each generator whether it is there, and keeps the answers for
 /// [`offered`]: NGX, once [`crate::dlss::prepare`] made it ready, and AMD's
 /// runtime, once [`crate::ffx::prepare`] loaded it. The lines to print:
@@ -750,7 +755,7 @@ pub(crate) struct Dispatched {
 
 /// Our copies of a frame's depth and motion vectors. Whoever names them in
 /// a list holds a share until the list has run.
-struct InputCopies {
+pub(crate) struct InputCopies {
     depth: ID3D12Resource,
     vectors: ID3D12Resource,
     /// Width, height and format of the title's two textures.
@@ -758,9 +763,9 @@ struct InputCopies {
 }
 
 /// A frame's inputs, from its dispatch to its present.
-struct Inputs {
+pub(crate) struct Inputs {
     copies: Arc<InputCopies>,
-    render: [u32; 2],
+    pub(crate) render: [u32; 2],
     /// The part of the motion vector texture the frame uses.
     vectors_size: [u32; 2],
     vectors_scale: [f32; 2],
@@ -768,10 +773,32 @@ struct Inputs {
     reset: bool,
     planes: [f32; 2],
     fov: f32,
-    depth_inverted: bool,
+    pub(crate) depth_inverted: bool,
     vectors_jittered: bool,
     vectors_at_output: bool,
     camera: Option<Camera>,
+    /// The tick that built the frame (`crate::framewarp::rendering`; 0:
+    /// none known).
+    pub(crate) tick: u64,
+}
+
+impl Inputs {
+    /// The frame's camera, if the title's record is the camera of its
+    /// dispatch ([`View::of`]).
+    pub(crate) fn view(&self) -> Option<View> {
+        self.camera.as_ref().and_then(|camera| View::of(camera, self))
+    }
+
+    /// Our copy of the frame's depth, in the state a shader outside the
+    /// pixel stage reads it in.
+    pub(crate) fn depth(&self) -> &ID3D12Resource {
+        &self.copies.depth
+    }
+
+    /// A share of the copies, for whoever names them in a list.
+    pub(crate) fn copies(&self) -> Arc<InputCopies> {
+        self.copies.clone()
+    }
 }
 
 static COPIES: Mutex<Option<Arc<InputCopies>>> = Mutex::new(None);
@@ -871,8 +898,9 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
-    // Streamline's frame generation (`crate::slfg`) tags the same copies.
-    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) {
+    // Streamline's frame generation (`crate::slfg`) tags the same copies,
+    // and Frame Warp (`crate::framewarp`) warps by the same depth and camera.
+    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) && !crate::framewarp::on() {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
@@ -914,6 +942,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         vectors_jittered: d.vectors_jittered,
         vectors_at_output: d.vectors_at_output,
         camera: CAMERA_SOURCE.get().and_then(|read| read()),
+        tick: crate::framewarp::rendering(),
     };
     let key = title_list as usize;
     let mut pending = held(&PENDING);
@@ -990,13 +1019,13 @@ fn single(m: &M4) -> [[f32; 4]; 4] {
 /// A camera as the feature wants it. Vectors are rows and a matrix stands
 /// to their right, as in the title: translation in the fourth row.
 #[derive(Clone, Copy)]
-struct View {
+pub(crate) struct View {
     /// Camera space to the world, and back.
-    to_world: M4,
-    from_world: M4,
+    pub(crate) to_world: M4,
+    pub(crate) from_world: M4,
     /// Camera space to clip space without jitter, and back.
-    to_clip: M4,
-    from_clip: M4,
+    pub(crate) to_clip: M4,
+    pub(crate) from_clip: M4,
     near: f32,
     far: f32,
     /// Radians.
@@ -1877,6 +1906,19 @@ mod give_up_tests {
     }
 }
 
+/// The inputs of the dispatch last submitted, for Frame Warp
+/// (`crate::framewarp`), which takes them where no frame is generated.
+pub(crate) fn take_submitted() -> Option<Inputs> {
+    held(&SUBMITTED).take()
+}
+
+/// Frame Warp went off: what the dispatches gathered for it alone is let go.
+pub(crate) fn forget_unless_generating() {
+    if generated_each() == 0 && !crate::slfg::live() {
+        forget_inputs();
+    }
+}
+
 /// Inputs gathered so far are let go: no present takes them.
 fn forget_inputs() {
     {
@@ -1948,10 +1990,11 @@ fn switch(
 
 /// The title presents `shown` (a title texture's host copy of `size`)
 /// with the planes `over` it, in a window of `window`; `format` is the
-/// swap chain's, which fits `shown`. True: its picture is shown by us,
-/// after the frames generated before it. False: the caller presents it as
-/// it always did (`plain`: it has to, the frame is read back at once), and
-/// nothing of ours waits to be shown.
+/// swap chain's, which fits `shown`; `hudless` is `shown` as it was before
+/// the title drew its interface in, where that was kept. True: its picture
+/// is shown by us, after the frames generated before it. False: the caller
+/// presents it as it always did (`plain`: it has to, the frame is read back
+/// at once), and nothing of ours waits to be shown.
 pub(crate) fn present(
     host: &Host,
     swap_chain: &IDXGISwapChain3,
@@ -1961,13 +2004,8 @@ pub(crate) fn present(
     window: [u32; 2],
     format: DXGI_FORMAT,
     plain: bool,
+    hudless: Option<ID3D12Resource>,
 ) -> bool {
-    // The frame's colour without the interface: this present's texture joins the
-    // ring of textures the title presents, and the first copy submitted for it
-    // since its last present, if any, is it (`crate::hudless`). Consumed
-    // here whether or not this frame is generated: a copy of an earlier
-    // frame's composite is never taken for a later one's.
-    let hudless = crate::hudless::presented(&shown.texture);
     let target = wanted();
     if target.1 == 0 && generated_each() == 0 {
         // Off, and nothing of ours is left.

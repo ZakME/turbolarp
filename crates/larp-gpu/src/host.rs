@@ -10349,6 +10349,35 @@ impl Host {
         Ok(())
     }
 
+    /// Runs `list`, a closed list of Frame Warp's (`crate::framewarp`), as
+    /// [`Host::run_own`] runs frame generation's, and signals `fence` with
+    /// `value` behind it. With a `gate` (a value, a fence and a value of
+    /// that fence) the queue first signals `fence` with the gate's first
+    /// value, which says that the card has run everything before the list,
+    /// and then waits for the gate's fence to reach its value before it
+    /// runs the list: whoever opens the gate decides what the list reads
+    /// at the last moment.
+    pub(crate) fn run_own_gated(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        fence: &ID3D12Fence,
+        value: u64,
+        gate: Option<(u64, &ID3D12Fence, u64)>,
+    ) -> windows::core::Result<()> {
+        // SAFETY: a closed list, our queue and the caller's fences.
+        unsafe {
+            let graphics = &self.queues[crate::queues::GRAPHICS];
+            if let Some((reached, gate, open)) = gate {
+                graphics.Signal(fence, reached)?;
+                graphics.Wait(gate, open)?;
+            }
+            self.own_exec(12, &[Some(list.cast()?)]);
+            graphics.Signal(fence, value)?;
+        }
+        self.card_sent(crate::queues::GRAPHICS);
+        Ok(())
+    }
+
     /// Sends `list`, a closed list of ours (the present's copy), as a
     /// flight ([`late`]): not waited for, settled with the
     /// others. `textures` are the title textures the copy or plane draws
@@ -16178,12 +16207,41 @@ impl Host {
         // Streamline's frame generation (`crate::slfg`): the swap chain is
         // its own and generates at our present; larp's own stays out.
         let streamline = crate::slfg::live();
+        // The frame's colour without the interface: this present's texture
+        // joins the ring of textures the title presents, and the first copy
+        // submitted for it since its last present, if any, is it
+        // (`crate::hudless`). Taken whether or not it is used: a copy of an
+        // earlier frame's composite is never taken for a later one's.
+        let hudless = if streamline { None } else { crate::hudless::presented(&shown.texture) };
         if !streamline
-            && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
+            && crate::dlssfg::present(
+                self,
+                &p.swap_chain,
+                shown,
+                &laid,
+                [own.0, own.1],
+                [width, height],
+                format,
+                read_now,
+                hudless.clone(),
+            )
         {
+            crate::framewarp::passed(true);
             p.meter.frame(p.hwnd);
             return Some(false);
         }
+        // Frame Warp (`crate::framewarp`): the picture turned to where the
+        // look is now, shown in place of the title's; its interface, where
+        // it is no plane of its own, is put back as it was. Not where
+        // frames are generated, nor where the frame is read back at once.
+        let warped = if streamline || read_now {
+            crate::framewarp::passed(streamline);
+            None
+        } else {
+            let hudless = if over.is_empty() { hudless.as_ref() } else { None };
+            crate::framewarp::present(self, shown, hudless, [own.0, own.1], format)
+        };
+        let texture = warped.as_ref().unwrap_or(texture);
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();

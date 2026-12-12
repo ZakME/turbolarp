@@ -512,6 +512,8 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         for line in larp_hle::dlssfg::prepare() {
             println!("dlss           {line}");
         }
+        // Frame Warp goes by the same inputs and NGX.
+        println!("dlss           {}", larp_hle::framewarp::prepare());
     }
     Ok(())
 }

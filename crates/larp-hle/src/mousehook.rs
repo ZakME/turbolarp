@@ -17,6 +17,11 @@
 //! the title has not asked for the camera lately (menus, the map), the mouse
 //! goes to the right stick as before. Nothing is hooked unless the hook's
 //! prologue matches that build's bytes.
+//!
+//! While Frame Warp is asked for (`larp_gpu::framewarp`), each look's
+//! deltas, the rate they were made at and the mouse counts still waiting are
+//! told to it: the look the title was handed, which a shown frame is turned
+//! by.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
@@ -149,6 +154,7 @@ pub fn add_motion(dx: i32, dy: i32) {
     if BASE.load(Ordering::Relaxed) != 0 {
         CAM_DX.fetch_add(dx, Ordering::Relaxed);
         CAM_DY.fetch_add(dy, Ordering::Relaxed);
+        larp_gpu::framewarp::mouse_moved(dx, dy);
     }
 }
 
@@ -156,6 +162,7 @@ pub fn add_motion(dx: i32, dy: i32) {
 pub fn clear_motion() {
     CAM_DX.store(0, Ordering::Relaxed);
     CAM_DY.store(0, Ordering::Relaxed);
+    larp_gpu::framewarp::mouse_dropped();
 }
 
 /// Whether the mouse turns the camera directly now: the hook is in, the
@@ -182,9 +189,45 @@ fn take_motion(block: usize) -> (i32, i32) {
     }
     let dx = CAM_DX.swap(0, Ordering::AcqRel);
     let dy = CAM_DY.swap(0, Ordering::AcqRel);
-    let (dx, dy) = if last == 0 || now.saturating_sub(last) >= LIVE_US { (0, 0) } else { (dx, dy) };
+    let stale = last == 0 || now.saturating_sub(last) >= LIVE_US;
+    let (dx, dy) = if stale { (0, 0) } else { (dx, dy) };
     *latch = (block, now, dx, dy);
+    drop(latch);
+    if stale {
+        larp_gpu::framewarp::mouse_dropped();
+    }
     (dx, dy)
+}
+
+/// Tells Frame Warp (`larp_gpu::framewarp`, while it is asked for) what
+/// this call of the title's look function hands to the title: the block's
+/// heading and pitch as they stand (the title's own and what the mouse
+/// added), once for the two cameras that ask within [`BLEND_US`]. `rate`:
+/// the radians a count of the mouse turns the camera by, where the mouse
+/// turns it at this call.
+///
+/// # Safety
+/// `block` is the live `LookInputBlock` the title's look function filled.
+unsafe fn tell_frame_warp(block: usize, rate: Option<[f32; 2]>) {
+    static TOLD: Mutex<(usize, u64)> = Mutex::new((0, 0));
+    let now = now_us();
+    {
+        let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+        if block != told.0 && told.0 != 0 && now.saturating_sub(told.1) < BLEND_US {
+            return;
+        }
+        *told = (block, now);
+    }
+    // SAFETY: the caller's promise: `+0x00` and `+0x04` are the block's deltas.
+    let handed = unsafe {
+        [(block as *const f32).read_unaligned(), (block as *const u8).add(0x04).cast::<f32>().read_unaligned()]
+    };
+    larp_gpu::framewarp::looked(&larp_gpu::framewarp::Look {
+        handed,
+        rate: rate.unwrap_or([0.0; 2]),
+        waiting: [CAM_DX.load(Ordering::Relaxed), CAM_DY.load(Ordering::Relaxed)],
+        live: rate.is_some(),
+    });
 }
 
 unsafe extern "C" fn look_entered(regs: *mut Regs) {
@@ -205,17 +248,28 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     // SAFETY: `after_code`'s return-address slot on the stack.
     unsafe { *slot = ret };
 
+    // Frame Warp is told what each call hands to the title, the ones that
+    // hand the mouse nothing too.
+    let warp = larp_gpu::framewarp::listening();
     if !mouse::mouse_captured() {
         clear_motion();
         LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
+        if warp {
+            // SAFETY: the live block the callee just filled.
+            unsafe { tell_frame_warp(block as usize, None) };
+        }
         return;
     }
     if cached_radial_wheel_active() || mouse::right_stick_mouse_active() {
         clear_motion();
+        if warp {
+            // SAFETY: the live block the callee just filled.
+            unsafe { tell_frame_warp(block as usize, None) };
+        }
         return;
     }
     let (dx, dy) = take_motion(block as usize);
-    if dx == 0 && dy == 0 {
+    if dx == 0 && dy == 0 && !warp {
         return;
     }
     let _ = std::panic::catch_unwind(|| {
@@ -231,6 +285,11 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             let sy = if zoom_y.is_finite() && (0.02..=2.0).contains(&zoom_y) { zoom_y } else { 1.0 };
             // Z up, right handed: the mouse right (+dx) turns clockwise
             // (-heading), the mouse up (-dy) raises the pitch.
+            let rate = [-sens * sx, if invert_y { sens * sy } else { -sens * sy }];
+            if dx == 0 && dy == 0 {
+                tell_frame_warp(block as usize, Some(rate));
+                return;
+            }
             let dh = -(dx as f32) * sens * sx;
             let dp = if invert_y { dy as f32 } else { -(dy as f32) } * sens * sy;
             let heading_ptr = (block as *mut u8).cast::<f32>();
@@ -244,6 +303,9 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             (block as *mut u8).add(0x8c).cast::<f32>().write_unaligned(1.0);
             (block as *mut u8).add(0x90).cast::<u32>().write_unaligned(now_ms);
             (block as *mut u8).add(0x94).write(1);
+            if warp {
+                tell_frame_warp(block as usize, Some(rate));
+            }
         }
     });
 }

@@ -86,6 +86,37 @@ use `TextureCubeArray` to match. this turned out not to be the glass bug, but it
   (`1 1 0.00078125 -0.0013888889 1 1` at 1440p: original scale and jitter, radius 1, told as dilated). not tested
   yet.
 
+## reflex 2 frame warp (untested)
+
+- `LARP_FRAME_WARP=1` or the F10 row. nvidia's `nvngx_latewarp.dll` (ngx feature 15, the one THE FINALS ships) is
+  handed the finished frame, its depth and two cameras, the one the frame was drawn with and the one the mouse aims
+  at now, and gives back the frame turned to the second. parameter names and the late latch come from chasmlol's
+  reshade add-on (github.com/chasmlol/reflex2-framewarp-reshade). written blind: it type checks, the camera maths has
+  unit tests, nothing has run on a card yet.
+- the depth and the drawn camera are the copies frame generation already takes at the upscaler, so the layer's
+  upscaler has to be on. the aimed camera is the drawn one plus the look the mouse hook handed the game since the
+  tick that frame was built in, plus the counts still waiting.
+- nobody tells the layer which tick a frame shows or which way the game's camera turns for a look, so it measures
+  it: every shown frame, the camera's turn since the last one is set against the look handed in between, for a lag of
+  0 to 3 ticks and both signs. an axis is only warped once one of those has agreed for a while
+  (`trust_by_lag_heading_pitch` in the log reaching `trust_on`). `camera_turn_per_look_by_lag` should sit near 1.00
+  or -1.00 for the lag it picked; if it doesn't the game is not turning the camera by what it is handed and nothing
+  gets warped (`not_trusted` counts those frames).
+- third person: the camera swings on an arm around the car or the character, so the eye moves when it turns. the arm
+  is fitted from the last frames (`arm_right_up_back`); `LARP_FRAME_WARP_ORBIT=0` turns the camera where it stands.
+- the hud: on the series x preset the frame before the interface is drawn is what gets warped and the interface is
+  put back unmoved after (the same capture frame generation uses, `LARP_FG_HUDLESS`). on series s the interface is
+  its own plane and never was in the frame.
+- late latch: the card is made to wait right before the warp, a thread aims again with the newest mouse, rewrites
+  the cameras and lets it go (`gates_aimed_again`; `gates_opened_late` are waits given up after 250 ms).
+  `LARP_FRAME_WARP_LATCH=0` aims once at present.
+- not done: warping generated frames (off while frame generation is on), the stick (it only gets the part of the
+  look already handed to the game), filling the edges that turn into view beyond what nvidia's model does, keeping
+  the gun or the car unwarped.
+- if it does nothing read the `Frame Warp: last ten seconds` line in `play.log`: `no_inputs` = upscaler off,
+  `no_camera` = the camera hook saw nothing, `no_tick` = the frame could not be tied to a game tick, `no_look` = the
+  mouse hook is not running (pad, or not build 1.0.2.1), `format` = the swap chain's format is not one it writes.
+
 ## how to hunt one of these
 
 1. run once with `-ShaderSave` so the console shaders (with their names) get saved.

@@ -56,6 +56,9 @@ pub enum Target {
     /// Opt-in NVAPI CPU-Visible VRAM (CVV) for NVIDIA GPUs with Resizable BAR /
     /// expanded BAR1 (> 256 MiB) when D3D12 `GPU_UPLOAD` is unavailable: 0 off, 1 on.
     NvapiCvv,
+    /// NVIDIA Reflex 2 Frame Warp (`larp_gpu::framewarp`): 0 off, 1 on, 2 on
+    /// for the frames frame generation makes too.
+    FrameWarp,
     /// The title's first-person view (`larp_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
@@ -90,6 +93,7 @@ impl Target {
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
             Target::NvapiCvv => Some("off"),
+            Target::FrameWarp => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
             Target::Fov => Some("stock"),
@@ -113,6 +117,7 @@ impl Target {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::NvapiCvv
+            | Target::FrameWarp
             | Target::FirstPerson
             | Target::Fov
             | Target::Language => false,
@@ -414,6 +419,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0), c("boost", 2.0)],
         when: When::Now,
         env: Some("LARP_REFLEX"),
+    },
+    Setting {
+        key: "frame_warp",
+        page: Page::Picture,
+        label: "NVIDIA Reflex 2 Frame Warp",
+        about: "Each frame is turned to where the mouse or the stick aims at the moment it is shown, so the look shows sooner than the title draws it. With frame generation: the generated frames are turned too, as each is shown (DLSS frame generation; NVIDIA does not offer the two together). Needs NVIDIA's nvngx_latewarp.dll beside larp.exe or in dlss\\ and the layer's upscaler; with a pad, switch it on before the game starts. Untested.",
+        target: Target::FrameWarp,
+        choices: &[c("off", 0.0), c("on", 1.0), c("on with frame generation", 2.0)],
+        when: When::Now,
+        env: Some("LARP_FRAME_WARP"),
     },
     Setting {
         key: "texture_detail",

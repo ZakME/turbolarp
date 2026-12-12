@@ -386,6 +386,7 @@ fn sleep_enabled() -> bool {
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
     crate::timeline::tick_begin();
+    crate::framewarp::tick_begin();
     let Some(api) = api() else { return };
     let frame = number();
     if sleep_enabled() {
@@ -412,6 +413,7 @@ pub fn tick_begin() {
 /// The game tick [`tick_begin`] opened has returned.
 pub fn tick_end() {
     crate::timeline::ev("tick1", 0, 0);
+    crate::framewarp::tick_end();
     let frame = TICK.swap(0, Relaxed);
     if frame != 0
         && let Some(api) = api()
@@ -425,6 +427,7 @@ pub fn tick_end() {
 /// a tick's second flip, nothing.
 pub fn frame_built() {
     crate::timeline::ev("built", 0, 0);
+    crate::framewarp::frame_built();
     let frame = TICK.load(Relaxed);
     if frame != 0 && FLIPPED.swap(frame, Relaxed) != frame && BUILT.swap(frame, Relaxed) != 0 {
         NOT_BEGUN.fetch_add(1, Relaxed);
@@ -437,6 +440,7 @@ pub fn frame_built() {
 /// event; its present takes a number of its own.
 pub fn frame_posted(token: u64) {
     crate::timeline::ev("post", token, 0);
+    crate::framewarp::frame_posted(token);
     let built = BUILT.swap(0, Relaxed);
     if token != 0 {
         NOT_BEGUN.fetch_add(u64::from(built != 0), Relaxed);

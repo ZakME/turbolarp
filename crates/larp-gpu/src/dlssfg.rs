@@ -2645,8 +2645,16 @@ earlier_to_clip {:?}
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     // The first generated frame now; the others and the title's own at
-    // even steps of its frame time.
-    p.show(host, Shown::Generated(0));
+    // even steps of its frame time. With the warp it too is shown by the
+    // pacer, once the card has made it: a picture is aimed when it is shown,
+    // and shown here it was aimed the time the card takes to make it (some
+    // 7 ms, measured) before it reached the screen, so every first picture
+    // stood behind the three after it by that much turn.
+    if pace_from_made() && p.warped.as_ref().is_some_and(|w| w.aimed.is_some()) {
+        p.waiting.push_back((now, Shown::Generated(0)));
+    } else {
+        p.show(host, Shown::Generated(0));
+    }
     // The steps start when the card has made that picture (`pacer`).
     p.anchor = pace_from_made().then_some((p.sent, now));
     let step = p.interval / (each + 1);

@@ -86,7 +86,34 @@ use `TextureCubeArray` to match. this turned out not to be the glass bug, but it
   (`1 1 0.00078125 -0.0013888889 1 1` at 1440p: original scale and jitter, radius 1, told as dilated). not tested
   yet.
 
-## reflex 2 frame warp (untested)
+## reflex 2 frame warp
+
+first runs on a card (a pad, dlss frame generation 4x to 6x, ~27 real frames a second):
+
+- it works: the feature loads and every picture gets warped. the look-to-camera fit lands on 1.00 at no lag.
+- the full turn is far too much at this frame rate: 16 degrees typical while turning, 13 of them look the game had
+  already taken in since the frame was built. the picture tears at the edges and around the character.
+- the third person arm fit was garbage (10 m to a side, 12 m up). it is bounded now (1.5 m to a side or above, 10 m
+  back) and then sits around 0.4 / 0 / 1.5.
+- swinging on the arm needs depth. a generated picture is warped with its real frame's depth, where the character
+  is somewhere else: bits of the character go transparent and a second character shows up, worst when running and
+  turning or when the camera bumps a wall and the arm gets short. so with frame generation it now turns about the
+  eye, which needs no depth. the character drifts a little to the side while turning.
+- a hard cap on the turn snaps when you reverse (the turn wants 13 degrees one way, then 13 the other, and the cap
+  flips between its two ends). a share of the turn doesn't: a quarter is the default with frame generation.
+- the stick's carried-on turn has to stay. without it the aim only moves when the game reads the stick, and the
+  camera steps at the base frame rate under the generated frames.
+- the first generated picture was shown (and so aimed) when the frame was presented, about 7 ms before the card had
+  made it, so it stood behind the others by that much turn. it is shown by the pacer once made now.
+- the edge: where a turn brings in what was never drawn, the runtime left the unturned frame, so a strip at the
+  edge showed everything twice. with `Latewarp.IsRenderedFrame` set to 1 on every picture it fills the strip itself
+  and it's invisible in play. `Latewarp.EvalFlags` 1, 2 and 4 made no difference. there is a smear of our own too
+  (`framewarp/edge.rs`), off.
+- frame generation 5x and 6x look choppy with or without the warp: the pacer drops what is still waiting when the
+  next real frame arrives early, and real frames ran 27 to 43 ms. at 6x the 4th and 5th generated pictures were
+  shown about half the time. 4x shows all of them.
+- `warp.txt` and `warplog` in the `LARP_FG_DUMP` folder are how all of this was found without relaunching.
+
 
 - `LARP_FRAME_WARP=1` (`2` for generated frames too) or the F10 row. nvidia's `nvngx_latewarp.dll` (ngx feature 15,
   the one THE FINALS ships) is handed the finished frame, its depth and two cameras, the one the frame was drawn with

@@ -443,7 +443,14 @@ fn fit(steps: &[(V3, [V3; 3])], prior: V3) -> Fit {
             told += swung * swung;
         }
     }
-    let sound = arm.iter().all(|v| v.is_finite()) && dot(arm, arm) <= 15.0 * 15.0;
+    // An arm as a camera behind a player or a car has: the eye behind what
+    // it swings about, a little to a side or above it at most. (The frames
+    // say little of the part along an axis the camera hardly turns about,
+    // and a fit of them alone gave arms ten metres to a side or above.)
+    let sound = arm.iter().all(|v| v.is_finite())
+        && arm[0].abs() <= 1.5
+        && arm[1].abs() <= 1.5
+        && (0.0..=10.0).contains(&arm[2]);
     if !sound || left > 0.25 * told + steps.len() as f64 * 0.004 * 0.004 {
         return Fit::Not;
     }

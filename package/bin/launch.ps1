@@ -85,7 +85,7 @@ if ($CardTimes) { $env:LARP_CARD_TIMES = '1' }
 # Optional: uncomment to enable MFGUnlocker (DLSS FG on RTX 30-series) or HDR10 output:
 # $env:LARP_MFG_UNLOCKER = '1'
 # $env:LARP_HDR = '1'
-# Optional: NVIDIA Reflex 2 Frame Warp (experimental, untested; also in the F10 menu). Each frame is turned to the newest
+# Optional: NVIDIA Reflex 2 Frame Warp (experimental; also in the F10 menu). Each frame is turned to the newest
 # mouse or stick look right before it is shown. Needs your own nvngx_latewarp.dll (from a game that ships Frame Warp) in
 # bin\dlss and the upscaler on. '1' stands aside while frames are generated, '2' warps the generated frames too.
 # Uncomment the line to turn it on.

@@ -68,6 +68,7 @@
 //! (`crate::slfg`) makes its pictures out of our sight, and none is warped.
 
 mod aim;
+mod edge;
 
 use std::ffi::{CString, c_void};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -621,13 +622,89 @@ fn aimed(tick: u64, view: &crate::dlssfg::View) -> Result<Aimed, Stand> {
     })
 }
 
+/// What a warp is made with. Without a file, as measured on a card
+/// (2026-12-12, a pad, 27 frames a second generated to 106): with frame
+/// generation a quarter of the turn and the camera turned where it stands
+/// (the whole turn was 16 degrees and tore the picture; the eye carried on
+/// an arm needs the depth of each picture, and a generated one has only
+/// its frame's: holes in the player and a second player); a frame's own
+/// picture alone, the whole turn on the arm, as before. Either way the
+/// runtime is told each picture is a rendered frame
+/// (`Latewarp.IsRenderedFrame`): it then fills the edge a turn brings into
+/// view itself, where without it left the unturned frame there (a second
+/// stop sign beside the first). Our own smear of that edge ([`edge`]) is
+/// kept for a trial, off.
+///
+/// `warp.txt` in `LARP_FG_DUMP`'s folder gives them for a trial (re-read
+/// twice a second; numbers left out stay as above): the most a picture is
+/// turned by (radians; 0: no limit below [`aim::FAR`], beyond which nothing
+/// is warped), what the turn is multiplied by, whether the eye is carried
+/// on the fitted arm (0: turned where it stands), whether what the title
+/// has not been handed yet counts (the waiting mouse, a stick's coasting),
+/// how far the made-up edge is smeared ([`edge`]; 0: left as the runtime
+/// makes it), `Latewarp.IsRenderedFrame`, `Latewarp.EvalFlags`.
+/// And while a file `warplog` is there, a line for each picture into
+/// `warp.csv`: time (us), share, the frame's base look, the look handed,
+/// the look waiting, the turn made, the drawn heading and pitch, the arm.
+struct Tune {
+    read: Instant,
+    given: Vec<f64>,
+    log: Option<std::fs::File>,
+}
+
+static TUNE: Mutex<Option<Tune>> = Mutex::new(None);
+
+const KNOBS: usize = 7;
+const CAP: usize = 0;
+const STRENGTH: usize = 1;
+const ARM: usize = 2;
+const WAITING: usize = 3;
+const SMEAR: usize = 4;
+const RENDERED: usize = 5;
+const FLAGS: usize = 6;
+
+/// The knobs of a warp (`generated`: of a picture frame generation shows),
+/// and whether pictures are logged.
+fn tune(generated: bool) -> ([f64; KNOBS], bool) {
+    let mut knobs = if generated { [0.0, 0.25, 0.0, 1.0, 0.0, 1.0, 0.0] } else { [0.0, 1.0, 1.0, 1.0, 0.0, 1.0, 0.0] };
+    let Some(folder) = crate::fgdump::folder() else { return (knobs, false) };
+    let mut held = held(&TUNE);
+    let stale = held.as_ref().is_none_or(|t| t.read.elapsed() > Duration::from_millis(500));
+    if stale {
+        let given = std::fs::read_to_string(folder.join("warp.txt"))
+            .map(|text| text.split_whitespace().filter_map(|w| w.parse().ok()).collect())
+            .unwrap_or_default();
+        let wanted = folder.join("warplog").exists();
+        let log = match (held.take().and_then(|t| t.log), wanted) {
+            (Some(log), true) => Some(log),
+            (None, true) => std::fs::OpenOptions::new().create(true).append(true).open(folder.join("warp.csv")).ok(),
+            (_, false) => None,
+        };
+        *held = Some(Tune { read: Instant::now(), given, log });
+    }
+    let t = held.as_ref();
+    if let Some(t) = t {
+        for (to, from) in knobs.iter_mut().zip(&t.given) {
+            *to = *from;
+        }
+    }
+    (knobs, t.is_some_and(|t| t.log.is_some()))
+}
+
+fn tune_log(line: std::fmt::Arguments) {
+    use std::io::Write;
+    if let Some(log) = held(&TUNE).as_mut().and_then(|t| t.log.as_mut()) {
+        let _ = writeln!(log, "{line}");
+    }
+}
+
 /// The cameras a picture is warped with now. `share` 1: a frame's own
 /// picture, turned from the frame's camera to where the look is. Less: a
 /// picture generated that share of the way from the frame `before` to
 /// `frame`, turned from the camera between the two. None: the picture is
 /// shown as it is (the look is too far from it, or there is no frame
 /// before).
-fn cameras_now(before: Option<&Aimed>, frame: &Aimed, share: f64) -> Option<aim::Cameras> {
+fn cameras_now(before: Option<&Aimed>, frame: &Aimed, share: f64, generated: bool) -> Option<aim::Cameras> {
     let (drawn, latch) = if share >= 1.0 {
         (frame.drawn, frame.latch)
     } else {
@@ -636,9 +713,45 @@ fn cameras_now(before: Option<&Aimed>, frame: &Aimed, share: f64) -> Option<aim:
         let base = [0, 1].map(|axis| before.latch.base[axis] + (frame.latch.base[axis] - before.latch.base[axis]) * share);
         (drawn, aim::Latch { base, signs: frame.latch.signs, pitch: aim::bearing(&drawn.to_world)[1] })
     };
-    let turn = aim::turn(&latch, &look_now())?;
+    let (k, logged) = tune(generated);
+    let mut now = look_now();
+    let waiting = now.waiting;
+    if k[WAITING] < 1.0 {
+        now.waiting = [0.0; 2];
+    }
+    let arm = if k[ARM] < 1.0 { [0.0; 3] } else { frame.arm };
+    let turn = aim::turn(&latch, &now).map(|turn| {
+        let mut turn = turn.map(|v| v * k[STRENGTH]);
+        let length = turn[0].hypot(turn[1]);
+        if k[CAP] > 0.0 && length > k[CAP] {
+            turn = turn.map(|v| v * k[CAP] / length);
+        }
+        turn
+    });
+    if logged {
+        let bearing = aim::bearing(&drawn.to_world);
+        let turn = turn.unwrap_or([f64::NAN; 2]);
+        tune_log(format_args!(
+            "{},{share:.3},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.3},{:.3},{:.3}",
+            now_us(),
+            latch.base[0],
+            latch.base[1],
+            now.handed[0],
+            now.handed[1],
+            waiting[0],
+            waiting[1],
+            turn[0],
+            turn[1],
+            bearing[0],
+            bearing[1],
+            frame.arm[0],
+            frame.arm[1],
+            frame.arm[2],
+        ));
+    }
+    let turn = turn?;
     TURN_MOST.fetch_max((turn[0].hypot(turn[1]) * 1e6) as u64, Relaxed);
-    Some(aim::cameras(&drawn, &aim::turned(&drawn.to_world, turn, frame.arm)))
+    Some(aim::cameras(&drawn, &aim::turned(&drawn.to_world, turn, arm)))
 }
 
 /// Everything the warp has, under one lock, used by the thread that
@@ -988,6 +1101,8 @@ struct Evaluation<'a> {
     /// in place of those given here.
     buffer: Option<&'a ID3D12Resource>,
     frame: u32,
+    /// A picture frame generation shows ([`tune`]).
+    generated: bool,
 }
 
 /// Evaluates the feature on `list`; the result code.
@@ -1015,14 +1130,41 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation) -> u32 {
     map.set_pointer(c"Latewarp.PrevRenderedWorldToViewMatrix", e.cameras.drawn_from_world.as_ptr().cast());
     map.set_pointer(c"Latewarp.PrevRenderedViewToClipMatrix", e.cameras.to_clip.as_ptr().cast());
     map.set_u32(c"Latewarp.DepthInverted", u32::from(e.depth_inverted));
-    map.set_u32(c"Latewarp.EvalFlags", 0);
+    let (k, _) = tune(e.generated);
+    map.set_u32(c"Latewarp.EvalFlags", k[FLAGS] as u32);
     map.set_u32(c"Latewarp.UsePremultiplyUIAlpha", 0);
-    map.set_u32(c"Latewarp.IsRenderedFrame", 0);
+    map.set_u32(c"Latewarp.IsRenderedFrame", u32::from(k[RENDERED] >= 1.0));
     map.set_u32(c"Latewarp.FrameID", e.frame);
     // SAFETY: an open list of ours, a live feature and its map; the
     // cameras the map points to live until the call returns, which copies
     // them.
-    unsafe { (ngx.evaluate)(list.as_raw(), e.feature.handle as *const c_void, map.params, std::ptr::null()) }
+    let result = unsafe { (ngx.evaluate)(list.as_raw(), e.feature.handle as *const c_void, map.params, std::ptr::null()) };
+    // The edge the turn brought into view, which the runtime leaves as the
+    // frame was drawn: smeared from what is drawn further in ([`edge`]).
+    if succeeded(result)
+        && k[SMEAR] > 0.0
+        && let Some(host) = crate::host::host()
+    {
+        // SAFETY: a plain query of a live texture.
+        let format = unsafe { e.output.GetDesc() }.Format;
+        if let Err(why) = edge::record(
+            &host.device,
+            list,
+            e.colour,
+            e.output,
+            size,
+            format,
+            &e.cameras.buffer[..16],
+            e.depth_inverted,
+            k[SMEAR] as f32,
+        ) {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::warn!("Frame Warp: the made-up edge is not smeared ({why})");
+            }
+        }
+    }
+    result
 }
 
 /// The formats the warped picture can be written in.
@@ -1122,7 +1264,7 @@ pub(crate) fn present(
     if !written(format) || warp.refused == Some(size) {
         return not(Stand::Format);
     }
-    let Some(cameras) = cameras_now(None, &Aimed { drawn, latch, arm }, 1.0) else {
+    let Some(cameras) = cameras_now(None, &Aimed { drawn, latch, arm }, 1.0, false) else {
         return not(Stand::Far);
     };
     let pictures = warp.pictures_for(size, format)?;
@@ -1191,6 +1333,7 @@ pub(crate) fn present(
                         cameras: &cameras,
                         buffer: gated.then_some(&own.buffer),
                         frame,
+                        generated: false,
                     },
                 );
                 if !succeeded(result) {
@@ -1311,7 +1454,7 @@ pub(crate) fn generated_frame(tick: u64, view: &crate::dlssfg::View) -> Option<A
 /// that share of the way from the frame `before` to `frame`. None: it is
 /// shown as it is.
 pub(crate) fn cameras_of_picture(before: Option<&Aimed>, frame: &Aimed, share: f64) -> Option<aim::Cameras> {
-    let cameras = cameras_now(before, frame, share);
+    let cameras = cameras_now(before, frame, share, true);
     if cameras.is_none() {
         let _ = not(Stand::Far);
     }
@@ -1459,6 +1602,7 @@ impl Lent {
                     cameras,
                     buffer: None,
                     frame: self.frame,
+                    generated: true,
                 },
             );
             if succeeded(result)

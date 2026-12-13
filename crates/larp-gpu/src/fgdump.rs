@@ -25,7 +25,7 @@ const FRAMES: u32 = 4;
 /// Generations between a read-back's recording and its writing.
 const WAIT: u32 = 12;
 
-fn folder() -> Option<&'static PathBuf> {
+pub(crate) fn folder() -> Option<&'static PathBuf> {
     static FOLDER: OnceLock<Option<PathBuf>> = OnceLock::new();
     FOLDER
         .get_or_init(|| {
